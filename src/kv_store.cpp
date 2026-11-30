@@ -267,7 +267,7 @@ void KvGeometry::validate() const {
     if (layers == 0 || heads == 0 || dimension == 0 || block_tokens == 0 || capacity_tokens == 0 ||
         alignment == 0 || alignment > header_bytes || (alignment & (alignment - 1)) != 0 ||
         (layout != KvLayout::separate && layout != KvLayout::interleaved) ||
-        (contiguous_planes && layout != KvLayout::separate)) {
+        (contiguous_planes && layout != KvLayout::separate) || file_capacity() < capacity_tokens) {
         throw std::invalid_argument("invalid KV geometry");
     }
     (void) file_bytes();
@@ -275,6 +275,10 @@ void KvGeometry::validate() const {
 std::uint64_t KvGeometry::blocks_per_head() const {
     if (block_tokens == 0) throw std::invalid_argument("block_tokens must be positive");
     return (static_cast<std::uint64_t>(capacity_tokens) + block_tokens - 1) / block_tokens;
+}
+std::uint64_t KvGeometry::file_blocks_per_head() const {
+    if (block_tokens == 0) throw std::invalid_argument("block_tokens must be positive");
+    return (static_cast<std::uint64_t>(file_capacity()) + block_tokens - 1) / block_tokens;
 }
 std::uint64_t KvGeometry::plane_bytes() const {
     return product(product(block_tokens, dimension), sizeof(Half));
@@ -284,10 +288,10 @@ std::uint64_t KvGeometry::slot_bytes() const {
     return layout == KvLayout::separate ? product(2, align_up(plane_bytes(), alignment)) : align_up(product(2, plane_bytes()), alignment);
 }
 std::uint64_t KvGeometry::value_offset() const {
-    return align_up(contiguous_planes ? product(product(capacity_tokens, dimension), sizeof(Half)) : plane_bytes(), alignment);
+    return align_up(contiguous_planes ? product(product(file_capacity(), dimension), sizeof(Half)) : plane_bytes(), alignment);
 }
 std::uint64_t KvGeometry::file_bytes() const {
-    const auto head_bytes = contiguous_planes ? product(2, value_offset()) : product(blocks_per_head(), slot_bytes());
+    const auto head_bytes = contiguous_planes ? product(2, value_offset()) : product(file_blocks_per_head(), slot_bytes());
     const auto data = product(product(layers, heads), head_bytes);
     if (data > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - header_bytes) {
         throw std::overflow_error("KV file size overflow");
@@ -300,7 +304,7 @@ std::uint64_t KvGeometry::block_offset(std::uint32_t layer, std::uint32_t head, 
         return header_bytes + product(static_cast<std::uint64_t>(layer) * heads + head, 2 * value_offset()) +
             product(block, plane_bytes());
     }
-    const auto index = (static_cast<std::uint64_t>(layer) * heads + head) * blocks_per_head() + block;
+    const auto index = (static_cast<std::uint64_t>(layer) * heads + head) * file_blocks_per_head() + block;
     return header_bytes + product(index, slot_bytes());
 }
 std::unique_ptr<RandomAccessFile> create_session_file(const std::filesystem::path & path, bool remove_on_close, bool reuse) {
@@ -427,7 +431,7 @@ FileKvStore::FileKvStore(KvGeometry geometry, std::unique_ptr<RandomAccessFile> 
     std::array<unsigned char, header_bytes> header{};
     std::memcpy(header.data(), "SOLIDKV1", 8);
     const std::uint64_t fields[] = {1, header_bytes, geometry.layers, geometry.heads, geometry.dimension,
-        geometry.block_tokens, geometry.capacity_tokens, geometry.alignment, static_cast<std::uint32_t>(geometry.layout),
+        geometry.block_tokens, geometry.file_capacity(), geometry.alignment, static_cast<std::uint32_t>(geometry.layout),
         sizeof(Half), geometry.contiguous_planes};
     for (std::size_t i = 0; i < std::size(fields); ++i) put_u64(header.data() + 8 + i * 8, fields[i]);
     write_exact(header.data(), header.size(), 0);

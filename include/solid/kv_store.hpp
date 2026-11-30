@@ -27,8 +27,12 @@ struct KvGeometry {
     std::uint32_t alignment = 4096;
     KvLayout layout = KvLayout::separate;
     bool contiguous_planes = false;
+    // 仅决定磁盘跨度；capacity_tokens 仍决定有效位置和设备工作区容量。
+    std::uint32_t file_capacity_tokens = 0;
 
     void validate() const;
+    std::uint32_t file_capacity() const { return file_capacity_tokens ? file_capacity_tokens : capacity_tokens; }
+    std::uint64_t file_blocks_per_head() const;
     std::uint64_t blocks_per_head() const;
     std::uint64_t plane_bytes() const;
     std::uint64_t slot_bytes() const;

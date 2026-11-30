@@ -1165,6 +1165,7 @@ AttentionAdapter::AttentionAdapter(const llama_model * model, const AttentionCon
     KvGeometry geometry{hp.n_layer(), hp.n_head_kv(), hp.n_embd_head_k(), options.block_tokens, capacity, 4096,
                         options.interleaved ? KvLayout::interleaved : KvLayout::separate};
     geometry.contiguous_planes = !options.in_memory && !options.interleaved;
+    geometry.file_capacity_tokens = options.session_file_capacity_tokens;
     impl_->dense_enabled = options.gpu_decode && !options.sparse && !options.fuse_kv_projection && geometry.contiguous_planes;
     if (options.infllm_attention && !options.in_memory && !options.prefetch && !options.interleaved &&
         !options.fuse_kv_projection && options.selection_replay.empty()) {

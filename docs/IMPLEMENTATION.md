@@ -34,6 +34,8 @@
 
    `config.hpp`、`config.cpp` 定义并解析复用开关，`llama_adapter.cpp` 将配置传入文件创建接口。`core_test.cpp` 核对预分配空间、独占打开、大小容量切换、两种 KV 布局的逻辑重置和 O_DIRECT 新数据读取；`config_test.cpp` 核对 SSD 文件保留与复用的配置组合。
 
+   `attention.session_file_capacity_tokens` 单独指定 SSD 的预留 token 容量。`KvGeometry` 分开计算逻辑块数和文件块数，连续 K/V 平面的跨度与块布局的层/头跨度由文件容量决定；位置边界、选择候选和设备工作区继续使用逻辑容量。文件头的容量字段记录物理预留容量，原有字段格式保持一致。省略配置时文件跨度跟随逻辑上下文。`core_test.cpp` 对两种布局核对固定层/头偏移、逻辑边界、内存分配与读写结果；`config_test.cpp` 核对文件容量的解析与范围。
+
 5. **独立关闭 KV 交织的 CUDA 消融路径**
 
    `solid-no-interleaved` 从完整 `solid` 配置复制，只将 `attention.layout` 改为 `separate`。两组保留相同的融合投影、GPU 评分、预算、提前预取、细粒度重叠和同步复用。`config.cpp`、`session.cpp`、`device_cache.cpp` 允许分离布局接入原预取链路；`ggml_prefetch.cpp` 为设备槽位建立 K、V 两个平面，分别提交历史块和当前行的搬运，以同一完成票据保护两份数据。两组历史批量上传使用同一规则：按目标地址排序，仅在源地址与目标地址均连续时合并同层的多个 KV 块；槽位生命周期保持原样。`llama_adapter.cpp` 按布局选择 K/V 视图的 stride 与偏移，attention 算法和算子保持相同。

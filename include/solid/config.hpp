@@ -46,6 +46,8 @@ struct AttentionConfig {
     bool keep_session_file = false;
     // 复用上轮文件已分配的空间；每次推理仍从空的逻辑 KV 开始。
     bool reuse_session_file = false;
+    // SSD 文件每层/每头的预留容量；0 跟随逻辑上下文，诊断时可固定文件偏移。
+    std::uint32_t session_file_capacity_tokens = 0;
     bool direct_decode_reads = false;
 };
 

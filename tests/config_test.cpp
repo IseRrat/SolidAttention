@@ -48,6 +48,9 @@ int main() {
         if (!solid::RunConfig::load(config).attention.reuse_session_file) throw std::runtime_error("session file reuse parsing");
         reject(prefix + ",\"attention\":{\"storage\":\"ssd\",\"sparse\":true,\"reuse_session_file\":true}}");
         reject(prefix + ",\"attention\":{\"storage\":\"memory\",\"sparse\":true,\"keep_session_file\":true,\"reuse_session_file\":true}}");
+        write(prefix + ",\"attention\":{\"storage\":\"ssd\",\"sparse\":true,\"session_file_capacity_tokens\":4096}}");
+        if (solid::RunConfig::load(config).attention.session_file_capacity_tokens != 4096) throw std::runtime_error("file capacity parsing");
+        reject(prefix + ",\"attention\":{\"storage\":\"ssd\",\"sparse\":true,\"session_file_capacity_tokens\":512}}");
         reject(prefix + ",\"unrecognized\":true}");
         reject(prefix + ",\"threads\":8}");
         reject(prefix + ",\"replay_token_ids\":[0]}");

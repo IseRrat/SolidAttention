@@ -157,6 +157,32 @@ void native_file_reuse() {
     }
     std::filesystem::remove(path);
 }
+// 固定磁盘跨度时，逻辑容量继续限制位置；两种文件布局的层/头偏移保持一致。
+void file_capacity_geometry() {
+    for (const auto layout : {solid::KvLayout::separate, solid::KvLayout::interleaved}) {
+        solid::KvGeometry small{2, 2, 128, 32, 64, 4096, layout, layout == solid::KvLayout::separate};
+        small.file_capacity_tokens = 4096;
+        auto large = small; large.capacity_tokens = 4096;
+        small.validate(); large.validate();
+        require(small.file_bytes() == large.file_bytes() && small.value_offset() == large.value_offset(), "fixed file capacity size");
+        for (std::uint32_t layer=0;layer<2;++layer) for (std::uint32_t head=0;head<2;++head) {
+            require(small.block_offset(layer,head,1) == large.block_offset(layer,head,1), "fixed file layer/head offset");
+        }
+        rejects([&] { (void)small.block_offset(0,0,2); });
+        solid::MemoryKvStore memory(small);
+        const auto resident = memory.resident_bytes();
+        small.file_capacity_tokens = 64;
+        solid::MemoryKvStore compact(small);
+        require(resident == compact.resident_bytes(), "disk reservation changed logical KV memory size");
+        auto raw=std::make_unique<TestFile>();
+        small.file_capacity_tokens=4096;
+        solid::FileKvStore disk(small,std::move(raw),2048);
+        std::vector<solid::Half> keys(256,solid::to_half(5)),values(256,solid::to_half(13));
+        disk.append(1,0,keys,values);disk.flush();
+        solid::KvBlock block;disk.read(1,1,0,block);
+        require(solid::from_half(block.key(0)[0])==5 && solid::from_half(block.value(0)[0])==13, "fixed-stride KV round trip");
+    }
+}
 void attention_and_selection() {
     solid::KvGeometry geometry{1, 2, 1, 2, 16, 64};
     solid::SparseBudget budget{4, 1, 1, 1};
@@ -271,6 +297,7 @@ int main() {
         write_failure();
         native_file();
         native_file_reuse();
+        file_capacity_geometry();
         attention_and_selection();
         session_batching();
         selection_replay();
