@@ -356,7 +356,7 @@ void fixed_upload_groups() {
         }
         cache.attention_complete(cache.attention_epoch());cache.finish();host.finish();
     }
-    // 预测块已在主机就绪但尚未上传时，正式计划不能把它们留在 Load 组里等待。
+    // 完整 Prefetch 结束后才进入正式纠错，预测命中不再与 Load 混在同一上传批次。
     {
         const solid::KvGeometry g{1,1,2,1,16,64,solid::KvLayout::interleaved};
         auto file=std::make_unique<File>();auto reader=std::make_unique<Reader>(file.get());
@@ -364,6 +364,7 @@ void fixed_upload_groups() {
         solid::Prefetcher host(store,{8,1,1,1},8,std::move(reader));
         GroupTransport transport;transport.batch_uploads=true;
         solid::DeviceCache cache(host,g,2,transport);host.begin(0,8);host.wait_reads();
+        cache.prefetch_ready();cache.wait_transfers();
         const std::vector<solid::HeadSelection> actual{{{0,2,4,5,8},{}}};
         auto leases=host.resolve_history(0,8,actual,
             [&](const auto & ids) {cache.begin_stage(ids);},{},{},false,

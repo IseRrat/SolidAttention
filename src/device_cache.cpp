@@ -135,14 +135,6 @@ DeviceCache::PrefetchUploadBatch * DeviceCache::prefetch_upload_batch() {
     }
     return &*prefetch_upload_;
 }
-void DeviceCache::reconcile_prefetch_upload(const std::vector<BlockIdentity> & keep) {
-    if (!prefetch_upload_) return;
-    const std::set<BlockIdentity> wanted(keep.begin(),keep.end());
-    for (auto it=prefetch_upload_->identities.begin();it!=prefetch_upload_->identities.end();) {
-        if (!wanted.count(*it)) { prefetch_upload_->pending.erase(*it); it=prefetch_upload_->identities.erase(it); }
-        else ++it;
-    }
-}
 bool DeviceCache::prefetch_upload_pending(const BlockIdentity & identity) const {
     return prefetch_upload_ && prefetch_upload_->pending.count(identity)!=0;
 }
@@ -480,8 +472,6 @@ void DeviceCache::begin_stage(const std::vector<BlockIdentity> & identities,std:
     } else {
         wait_transfers();
     }
-    if (transport_.batches_uploads()) (void) prefetch_upload_batch();
-    reconcile_prefetch_upload(keep);
     retain(keep);
     keep.resize(identities.size()); plan_uploads(std::move(keep),true);
 }

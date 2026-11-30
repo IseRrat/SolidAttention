@@ -127,7 +127,6 @@ private:
     std::uint32_t prefetch_done_layer_ = UINT32_MAX;
     std::uint64_t prefetch_done_position_ = UINT64_MAX;
     PrefetchUploadBatch * prefetch_upload_batch();
-    void reconcile_prefetch_upload(const std::vector<BlockIdentity> & keep);
     bool prefetch_upload_pending(const BlockIdentity & identity) const;
     bool submit_prefetch_uploads(const std::vector<SlotLease> & leases,const std::shared_ptr<BlockStage> & stage,
                                  const std::function<void()> & before_upload,bool individual=false);

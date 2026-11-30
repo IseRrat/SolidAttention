@@ -1173,6 +1173,12 @@ void GgmlPrefetch::select_impl(std::uint32_t layer, std::uint64_t position, cons
             work->dag.complete(select_task, impl_->trace.now());
             impl_->worker.notify_progress();
         }
+        // OL/SR 与 Naive 使用相同的完整 Prefetch 边界：预测 SSD 读取和
+        // 预测 H2D 全部结束后，才允许正式 Load 介入。
+        impl_->device.wait_transfers();
+        impl_->session.prefetcher().wait_reads();
+        impl_->device.prefetch_ready();
+        impl_->device.wait_transfers();
         work->dag.start(miss_read, impl_->trace.now());
         const bool admit_before_stage = work->deferred_archive && !impl_->transport.aliases_host_slots();
         auto & host = impl_->session.prefetcher();
@@ -1198,11 +1204,6 @@ void GgmlPrefetch::select_impl(std::uint32_t layer, std::uint64_t position, cons
         impl_->finish_prediction(work->layer,work->position);
         impl_->schedule_->fence({work->frame.block_reads_ready},
             impl_->trace.now(),"block_reads_reconciled");
-        // 当前正式工作集已 pin，剩余 host slots 可以立即让给下一层预测读。
-        // 这里只提前 SSD->CPU Prefetch；H2D 与 Store 仍等待各自完成前沿。
-        if (work->deferred_archive && impl_->mode!=ScheduleMode::naive &&
-            impl_->session.geometry().layers>1 && impl_->transport.defer_prefetch_slots())
-            impl_->next_layer(work);
         if (!copying) work->dag.start(history_h2d, impl_->trace.now());
     });
     if (asynchronous) {
@@ -1310,6 +1311,12 @@ std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t p
     } catch (...) { impl_->transport.clear_current(); throw; }
     for (const auto & lease : work->history) host.unpin(lease);
     work->history.clear();
+    // 当前历史块的 H2D 源租约已经由 DeviceCache 接管，host slot 可以回收。
+    // 在 attention 前启动下一层 SSD Prefetch，既保持重叠，也保证下一层
+    // 的完整 Prefetch 边界不会等待仍被当前层占住的 host slot。
+    if (work->deferred_archive && impl_->mode != ScheduleMode::naive &&
+        impl_->session.geometry().layers > 1 && impl_->transport.defer_prefetch_slots())
+        impl_->next_layer(work);
     work->consumed = true;
     const auto epoch=impl_->device.attention_epoch();
     if (impl_->events) impl_->events->arm(layer,epoch);
