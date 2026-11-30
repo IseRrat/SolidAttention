@@ -122,7 +122,7 @@ def audit_schedule(path, mode, *, blocks=False):
                  "history_h2d": ["miss_read_and_reconcile"] if serial else [selection],
                  append: ["kv_d2h_ready"] if serial else ["kv_d2h_ready", selection],
                  "current_h2d": [append] if serial else [append],
-                 "attention_until_boundary": ["current_h2d", "history_h2d"] if serial else ["current_h2d"], "buffered_ssd_store": ["attention_until_boundary", append],
+                 "attention_until_boundary": ["current_h2d", "history_h2d"] if serial else ["current_h2d"], "buffered_ssd_store": [append] if serial else ["attention_until_boundary", append],
                  # 下一层 SSD 预测读可与本层 attention 重叠；GPU 槽位的复用另受上传/读者依赖保护。
                  "next_layer_prefetch": ["attention_until_boundary"] if serial else []}
         archive_proof = names["kv_d2h_ready"]["fence"]

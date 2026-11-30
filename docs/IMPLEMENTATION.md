@@ -406,7 +406,7 @@
 
    `ggml_prefetch.hpp`、`llama_adapter.cpp` 增加 Naive 专用的预取完成入口与主机图节点。图沿用现有 query-token 算子建立阶段依赖，整批预取上传完成后才回传当前 FP16 KV。正式选块后的缺失 KV 继续通过整批 `resolve()` 读完，再交给设备工作区上传。
 
-   Naive 的 `next_layer_prefetch` 前驱改为本层 attention 完成，下一层预取从完成回执入口启动。当前 KV 进入每层写缓冲后，通过原有 `store_full_layer()` 提交满缓冲的异步写回，并收取真实写入完成回执。写缓冲仍按每层 32 KiB 合并。`schedule_ablation.py`、`test_schedule_tools.py` 对齐新的 Naive 依赖；`prefetch_test.cpp` 检查整批读完成边界，`prefetch_graph_test.cpp` 检查下一层读取启动位置、当前 KV 图依赖、连续解码输出与异步写入字节数。
+   Naive 的 `next_layer_prefetch` 前驱改为本层 attention 完成，下一层预取从完成回执入口启动。Naive 的 `buffered_ssd_store` 只依赖 `append_and_selection`（GPU→CPU Store/追加），不依赖 attention；OL 与 OL+SR 的 Store 仍依赖 attention 和当前 KV 追加，以对齐图 11(c) 中 attention 后与 Prefetch 并行写回的边界。当前 KV 进入每层写缓冲后，通过原有 `store_full_layer()` 提交满缓冲的异步写回，并收取真实写入完成回执。写缓冲仍按每层 32 KiB 合并。`schedule_ablation.py`、`test_schedule_tools.py` 对齐这两种 Store 依赖；`prefetch_test.cpp` 检查整批读完成边界，`prefetch_graph_test.cpp` 检查下一层读取启动位置、当前 KV 图依赖、连续解码输出与异步写入字节数。
 
    服务器独立构建目录 `build/naive-serial-check/` 完成 17 项 CPU 图、预取、生命周期及调度记录检查，InfLLM 三种调度的连续输出对照通过；10 项 Python 调度工具检查通过。三个修改的 C++ 文件使用现有 CUDA 配置单独编译通过，产物保存在 `build/naive-cuda-objects/`；检查日志位于 `results/server5090/naive-serial-fix/`。
 

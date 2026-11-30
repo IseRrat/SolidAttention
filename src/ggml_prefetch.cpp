@@ -660,7 +660,8 @@ std::vector<TaskSpec> layer_task_specs(ScheduleMode mode,bool archive,bool singl
             serial?std::vector<std::uint32_t>{kv_d2h}:std::vector<std::uint32_t>{kv_d2h,select_task},1},
         {"current_h2d",TaskResource::h2d,{append},1},
         {"attention_until_boundary",TaskResource::gpu,serial?std::vector<std::uint32_t>{current_h2d,history_h2d}:std::vector<std::uint32_t>{current_h2d},1},
-        {"buffered_ssd_store",TaskResource::ssd,{attention,append},1},
+        {"buffered_ssd_store",TaskResource::ssd,
+            serial?std::vector<std::uint32_t>{append}:std::vector<std::uint32_t>{attention,append},1},
         {"next_layer_prefetch",TaskResource::ssd,
             serial?std::vector<std::uint32_t>{attention}:std::vector<std::uint32_t>{},1},
     };
