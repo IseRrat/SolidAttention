@@ -9,6 +9,9 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#ifdef __linux__
+#include <sys/stat.h>
+#endif
 
 namespace {
 void require(bool value, const char * message) { if (!value) throw std::runtime_error(message); }
@@ -113,6 +116,46 @@ void native_file() {
         require(std::filesystem::exists(path), "existing session file was removed");
     }
     require(!std::filesystem::exists(path), "session cleanup");
+}
+// 同一磁盘区段切换容量/布局，检查逻辑 KV 重置与 O_DIRECT 新数据读取。
+void native_file_reuse() {
+    const auto path = std::filesystem::temp_directory_path() /
+        ("solid-kv-reuse-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const solid::KvGeometry large{1, 1, 128, 32, 4096, 4096, solid::KvLayout::separate, true};
+    {
+        solid::FileKvStore disk(large, solid::create_session_file(path, false, true), 2048);
+        disk.append(0, 0, std::vector<solid::Half>(128, solid::to_half(3)),
+                          std::vector<solid::Half>(128, solid::to_half(7)));
+        disk.flush();
+        rejects([&] { (void)solid::create_session_file(path, false, true); });
+    }
+    const auto allocated = std::filesystem::file_size(path);
+#ifdef __linux__
+    struct stat before{};
+    require(::stat(path.c_str(), &before) == 0 && static_cast<std::uint64_t>(before.st_blocks) * 512 >= allocated,
+            "KV file space was not preallocated");
+#endif
+    for (const auto layout : {solid::KvLayout::interleaved, solid::KvLayout::separate}) {
+        auto small = large; small.capacity_tokens = 64; small.layout = layout; small.contiguous_planes = layout == solid::KvLayout::separate;
+        solid::FileKvStore disk(small, solid::create_session_file(path, false, true), 2048);
+        require(disk.length(0) == 0, "reused session retained logical KV");
+        solid::KvBlock block;
+        rejects([&] { disk.read(0, 0, 0, block); });
+        disk.append(0, 0, std::vector<solid::Half>(128, solid::to_half(9)),
+                          std::vector<solid::Half>(128, solid::to_half(11)));
+        disk.flush();
+#ifdef __linux__
+        disk.enable_direct_reads();
+        struct stat after{};
+        require(::stat(path.c_str(), &after) == 0 && after.st_ino == before.st_ino && after.st_size == before.st_size &&
+                after.st_blocks >= before.st_blocks, "reuse changed or shrank the allocated file");
+#endif
+        disk.read(0, 0, 0, block);
+        require(solid::from_half(block.key(0)[0]) == 9 && solid::from_half(block.value(0)[0]) == 11,
+                "reused KV file returned previous session data");
+        require(std::filesystem::file_size(path) == allocated, "reuse released the larger file capacity");
+    }
+    std::filesystem::remove(path);
 }
 void attention_and_selection() {
     solid::KvGeometry geometry{1, 2, 1, 2, 16, 64};
@@ -227,6 +270,7 @@ int main() {
         store_layout(solid::KvLayout::interleaved);
         write_failure();
         native_file();
+        native_file_reuse();
         attention_and_selection();
         session_batching();
         selection_replay();

@@ -18,7 +18,11 @@
 #include <share.h>
 #include <sys/stat.h>
 #else
+#include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/file.h>
+#endif
 #endif
 
 namespace solid {
@@ -44,15 +48,46 @@ void put_u64(unsigned char * p, std::uint64_t value) {
 class NativeFile final : public RandomAccessFile {
 public:
     int native_handle() const override { return fd_; }
-    NativeFile(std::filesystem::path path, bool remove_on_close) : path_(std::move(path)), remove_(remove_on_close) {
+    NativeFile(std::filesystem::path path, bool remove_on_close, bool reuse) :
+        path_(std::move(path)), remove_(remove_on_close), reuse_(reuse) {
+        bool existing = false;
 #ifdef _WIN32
-        const auto status = _wsopen_s(&fd_, path_.c_str(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY,
-                                     _SH_DENYRW, _S_IREAD | _S_IWRITE);
+        auto status = _wsopen_s(&fd_, path_.c_str(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY,
+                               _SH_DENYRW, _S_IREAD | _S_IWRITE);
+        if (status == EEXIST && reuse_) {
+            existing = true;
+            status = _wsopen_s(&fd_, path_.c_str(), _O_RDWR | _O_BINARY, _SH_DENYRW, _S_IREAD | _S_IWRITE);
+        }
         if (status != 0) throw std::system_error(status, std::generic_category(), "create KV file");
 #else
         fd_ = ::open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ < 0 && errno == EEXIST && reuse_) {
+            existing = true;
+            fd_ = ::open(path_.c_str(), O_RDWR | O_CLOEXEC);
+        }
         if (fd_ < 0) throw std::system_error(errno, std::generic_category(), "create KV file");
 #endif
+        try {
+#ifdef __linux__
+            // 固定文件由串行实验复用，持锁到关闭，防止两个任务同时覆盖。
+            if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) fail("lock KV session file");
+#endif
+            if (existing) {
+                std::array<char, 8> magic{};
+                if (read_at(magic.data(), magic.size(), 0) != magic.size() ||
+                    std::memcmp(magic.data(), "SOLIDKV1", magic.size()) != 0) {
+                    throw std::runtime_error("reuse_session_file requires an existing SolidAttention KV file");
+                }
+            }
+        } catch (...) {
+#ifdef _WIN32
+            _close(fd_);
+#else
+            ::close(fd_);
+#endif
+            fd_ = -1;
+            throw;
+        }
     }
     ~NativeFile() override {
 #ifdef _WIN32
@@ -139,11 +174,21 @@ public:
     }
     void resize(std::uint64_t bytes) override {
         check_offset(bytes);
+        // 只重置逻辑会话：保留大文件的空间，避免缩小后再次分配新区段。
 #ifdef _WIN32
+        struct _stat64 attributes{};
+        if (_fstat64(fd_, &attributes) != 0) fail("stat KV file");
+        if (reuse_) bytes = std::max(bytes, static_cast<std::uint64_t>(attributes.st_size));
         const auto status = _chsize_s(fd_, bytes);
         if (status != 0) throw std::system_error(status, std::generic_category(), "resize KV file");
 #else
+        struct stat attributes{};
+        if (::fstat(fd_, &attributes) != 0) fail("stat KV file");
+        if (reuse_) bytes = std::max(bytes, static_cast<std::uint64_t>(attributes.st_size));
         if (::ftruncate(fd_, static_cast<off_t>(bytes)) != 0) fail("resize KV file");
+#ifdef __linux__
+        if (bytes && ::fallocate(fd_, 0, 0, static_cast<off_t>(bytes)) != 0) fail("preallocate KV file");
+#endif
 #endif
     }
 private:
@@ -154,6 +199,7 @@ private:
 #endif
     std::filesystem::path path_;
     bool remove_;
+    bool reuse_;
     static void check_offset(std::uint64_t value) {
         if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
             throw std::overflow_error("file offset overflow");
@@ -257,8 +303,8 @@ std::uint64_t KvGeometry::block_offset(std::uint32_t layer, std::uint32_t head, 
     const auto index = (static_cast<std::uint64_t>(layer) * heads + head) * blocks_per_head() + block;
     return header_bytes + product(index, slot_bytes());
 }
-std::unique_ptr<RandomAccessFile> create_session_file(const std::filesystem::path & path, bool remove_on_close) {
-    return std::make_unique<NativeFile>(path, remove_on_close);
+std::unique_ptr<RandomAccessFile> create_session_file(const std::filesystem::path & path, bool remove_on_close, bool reuse) {
+    return std::make_unique<NativeFile>(path, remove_on_close, reuse);
 }
 KvStore::KvStore(KvGeometry geometry) : geometry_(geometry) { geometry_.validate(); }
 void KvStore::read_rows(std::uint32_t layer, std::uint32_t head, std::uint64_t first, std::uint32_t count,

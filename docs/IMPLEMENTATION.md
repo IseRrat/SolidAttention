@@ -1,6 +1,6 @@
 # 实现记录
 
-更新日期为 2026-11-27。
+更新日期为 2026-11-30。
 
 ## 一、KV Consolidator
 
@@ -29,6 +29,10 @@
    SolidAttention 以 layer、KV head、交织物理块定位。两个 SSD 基线分别为每个 layer、KV head 保存连续 K 平面和 V 平面，文件头记录该布局。支持按行区间读取以及已提交数据和待写尾部的合并。纯卸载可用每个 head 两笔逻辑读取回已提交历史，稀疏卸载可以合并相邻命中行。交织布局沿用块版本和按块请求。
 
    [kv_store.hpp](../include/solid/kv_store.hpp)、[kv_store.cpp](../src/kv_store.cpp)。
+
+   Linux 文件初始化在设置容量后调用 `fallocate`，预分配完整 KV 文件空间。三种 SSD 方法使用同一文件准备接口。`attention.reuse_session_file=true` 配合 `keep_session_file=true` 重新打开已有 KV 文件，保留其 inode 和已分配的大容量；短上下文会话覆盖本轮使用的数据及文件头，逻辑层长度和写缓冲从零开始。复用入口核对 KV 文件标识，文件生命周期持有独占锁。预分配与文件检查均在会话初始化执行。
+
+   `config.hpp`、`config.cpp` 定义并解析复用开关，`llama_adapter.cpp` 将配置传入文件创建接口。`core_test.cpp` 核对预分配空间、独占打开、大小容量切换、两种 KV 布局的逻辑重置和 O_DIRECT 新数据读取；`config_test.cpp` 核对 SSD 文件保留与复用的配置组合。
 
 5. **独立关闭 KV 交织的 CUDA 消融路径**
 

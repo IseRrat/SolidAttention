@@ -108,7 +108,9 @@ public:
     }
 };
 
-std::unique_ptr<RandomAccessFile> create_session_file(const std::filesystem::path & path, bool remove_on_close);
+// Linux 在 resize 时预分配空间；reuse 保留已有 KV 文件及其较大的容量。
+std::unique_ptr<RandomAccessFile> create_session_file(const std::filesystem::path & path, bool remove_on_close,
+                                                  bool reuse = false);
 
 class KvStore {
 public:

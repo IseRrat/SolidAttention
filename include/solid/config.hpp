@@ -44,6 +44,8 @@ struct AttentionConfig {
     std::filesystem::path session_file;
     std::filesystem::path selection_replay;
     bool keep_session_file = false;
+    // 复用上轮文件已分配的空间；每次推理仍从空的逻辑 KV 开始。
+    bool reuse_session_file = false;
     bool direct_decode_reads = false;
 };
 

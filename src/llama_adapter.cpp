@@ -1218,7 +1218,8 @@ AttentionAdapter::AttentionAdapter(const llama_model * model, const AttentionCon
     if (options.in_memory) store = std::make_unique<MemoryKvStore>(geometry);
     else {
         if (!options.session_file.parent_path().empty()) std::filesystem::create_directories(options.session_file.parent_path());
-        store = std::make_unique<FileKvStore>(geometry, create_session_file(options.session_file, !options.keep_session_file),
+        store = std::make_unique<FileKvStore>(geometry, create_session_file(options.session_file, !options.keep_session_file,
+                                                                         options.reuse_session_file),
                                               options.write_buffer_bytes_per_layer);
     }
     impl_->model = model;
