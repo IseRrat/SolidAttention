@@ -26,7 +26,9 @@ with tempfile.TemporaryDirectory(prefix="solid-schedule-audit-") as temporary:
             observed_counts = {key: value for key, value in observed.items() if not key.endswith("_ns")}
             if observed_counts != expected:
                 raise ValueError(f"schedule trace differs from C++ metrics: {name}/{folder.name}: {observed} != {expected}")
-            archives=sum(json.loads(line).get("fence")=="kv_archive_copy_complete" for line in schedule.read_text().splitlines())
+            archives=sum(json.loads(line).get("fence") in {
+                "kv_archive_copy_complete","kv_projection_archive_complete","kv_archive_attention_complete"}
+                for line in schedule.read_text().splitlines())
             if archives != (observed["frames"] if name in ("device-input","shared-buffer") else 0):
                 raise ValueError(f"unexpected deferred KV archives: {name}/{folder.name}")
             residency=audit_residency(folder / "residency.jsonl", 2, 7 if name=="shared-buffer" else 6)

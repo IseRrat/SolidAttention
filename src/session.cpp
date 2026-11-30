@@ -257,13 +257,15 @@ std::vector<float> AttentionSession::infllm_prefill(std::uint32_t layer, std::ui
     return output;
 }
 void AttentionSession::observe_probabilities(std::uint32_t layer, std::uint64_t position, const std::vector<float> & probabilities) {
-    if (failed_ || !rope_ || early_) throw std::logic_error("InfLLM attention receipt without an active query");
+    // KV archive and attention-probability consumption have independent
+    // lifetimes: the archive may clear early_ before this graph callback runs.
+    if (failed_ || !rope_) throw std::logic_error("InfLLM attention receipt without an active query");
     try { representatives_->observe_probabilities(layer, position, probabilities); }
     catch (...) { failed_ = true; throw; }
 }
 void AttentionSession::observe_device_probabilities(std::uint32_t layer, std::uint64_t position, DeviceKvBatch kv, DeviceQuery scores,
     void * compute_stream, bool on_compute) {
-    if (failed_ || !rope_ || early_) throw std::logic_error("device probability receipt without an active query");
+    if (failed_ || !rope_) throw std::logic_error("device probability receipt without an active query");
     try { representatives_->observe_device_probabilities(layer, position, 1, kv, scores, false, compute_stream, on_compute); }
     catch (...) { failed_ = true; throw; }
 }
@@ -552,10 +554,10 @@ Prefetcher & AttentionSession::prefetcher() {
     if (!prefetch_) throw std::logic_error("prefetch is disabled");
     return *prefetch_;
 }
-void AttentionSession::begin_prefetch(std::uint32_t layer, std::uint64_t position) {
+void AttentionSession::begin_prefetch(std::uint32_t layer, std::uint64_t position,const std::vector<BlockIdentity> & retained) {
     if (failed_) throw std::runtime_error("attention session failed");
     if (prefetch_ && position >= prefill_tokens_ && position < geometry().capacity_tokens) {
-        try { prefetch_->begin(layer, position); } catch (...) { failed_ = true; throw; }
+        try { prefetch_->begin(layer, position,retained); } catch (...) { failed_ = true; throw; }
     }
 }
 std::vector<HeadSelection> AttentionSession::select_decode(std::uint32_t layer, std::uint64_t position, const std::vector<float> & query,
@@ -570,6 +572,7 @@ std::vector<HeadSelection> AttentionSession::select_decode(std::uint32_t layer, 
         if (after_append) after_append();
 
         auto selected = select(layer, position, query);
+        representatives_->finish_device_probabilities();
 
         record(layer, position, selected);
         for (const auto & head : selected) stats_.selected_tokens += head.positions.size();
@@ -592,6 +595,7 @@ std::vector<HeadSelection> AttentionSession::select_decode_device(std::uint32_t 
         if (after_append) after_append();
 
         auto selected = select_blocks(geometry(), budget_, *representatives_, layer, position, query);
+        representatives_->finish_device_probabilities();
 
         record(layer, position, selected);
         for (const auto & head : selected) stats_.selected_tokens += head.positions.size();
@@ -607,6 +611,7 @@ std::vector<HeadSelection> AttentionSession::select_before_kv(std::uint32_t laye
 
         representatives_->observe_query(layer, position, query);
         auto selected = select(layer, position, query);
+        representatives_->finish_device_probabilities();
 
         early_ = std::make_pair(layer, position);
         direct_early_ = false;
@@ -646,7 +651,8 @@ void AttentionSession::submit_before_kv_device(std::uint32_t layer, std::uint64_
         auto pending = submit_select_blocks(geometry(), budget_, *representatives_, layer, position, query);
         pending_device_selection_ = [this, layer, position, pending = std::move(pending)]() mutable {
             auto selected = pending();
-            if (!rope_) representatives_->finish_query_for_rank_device();
+            if (rope_) representatives_->finish_device_probabilities();
+            else representatives_->finish_query_for_rank_device();
 
             early_ = std::make_pair(layer, position);
             direct_early_ = true;
@@ -681,8 +687,7 @@ void AttentionSession::stage_device_keys(std::uint32_t layer, std::uint64_t posi
     }
     try {
 
-        if (rope_) validate_device_keys(keys, *direct_memory(), geometry().heads, geometry().dimension);
-        else representatives_->append_keys_device(layer, position, keys,compute_stream);
+        representatives_->append_keys_device(layer, position, keys,compute_stream);
 
         device_keys_staged_ = true;
     } catch (...) { failed_ = true; throw; }
@@ -697,11 +702,6 @@ void AttentionSession::archive_device_kv(std::uint32_t layer, std::uint64_t posi
 
         prefetch_->wait_store(layer);
         store_->append_interleaved(layer, position, kv);
-        if (rope_) {
-            std::vector<Half> keys(kv.size() / 2);
-            copy_keys(geometry(), kv.data(), keys);
-            representatives_->append_keys(layer, position, keys);
-        }
 
         stats_.decode_kv_download_bytes += kv.size()*sizeof(Half);
         ++stats_.direct_decode_queries;

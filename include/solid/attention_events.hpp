@@ -22,6 +22,9 @@ public:
     void arm(std::uint32_t layer,std::uint64_t epoch);
     std::optional<AttentionReceipt> poll(std::uint32_t layer,std::uint64_t epoch);
     void boundary(AttentionProof proof,std::uint64_t epoch=0);
+    // Wake the coordinator at the formal Q frontier without claiming that the
+    // query boundary proves attention completion.
+    void handoff(std::uint64_t epoch=0);
     void stop() noexcept;
     bool stopped() const { return stopping_.load(std::memory_order_acquire); }
     bool boundary_seen(std::uint64_t epoch) const;

@@ -117,6 +117,11 @@ void AttentionEvents::boundary(AttentionProof proof,std::uint64_t epoch) {
     if (proof!=AttentionProof::attention_boundary) handoff_.store(active,std::memory_order_release);
     boundary_.store(active,std::memory_order_release); wake();
 }
+void AttentionEvents::handoff(std::uint64_t epoch) {
+    const auto active=active_.load(std::memory_order_acquire);
+    if (!active || (epoch && epoch!=active)) return;
+    handoff_.store(active,std::memory_order_release); wake();
+}
 bool AttentionEvents::boundary_seen(std::uint64_t epoch) const { return epoch && boundary_.load(std::memory_order_acquire)==epoch; }
 bool AttentionEvents::handoff_seen(std::uint64_t epoch) const { return epoch && handoff_.load(std::memory_order_acquire)==epoch; }
 void AttentionEvents::stop() noexcept { stopping_.store(true,std::memory_order_release); wake(); }

@@ -76,7 +76,7 @@ std::shared_ptr<trace::Batch> DeviceCache::upload_phase(std::uint32_t layer, boo
 void DeviceCache::poll_transfers(bool wait,std::optional<std::uint64_t> through) {
     std::exception_ptr error;
     for (auto it = transfers_.begin(); it != transfers_.end();) {
-        if (!transport_.complete(it->ticket,wait && (!through || it->ticket<=*through))) { ++it; continue; }
+        if (!transport_.complete(it->ticket,wait && (!through || it->ticket<=*through))) break;
         for (const auto & slot : it->slots) {
             if (slot.host) host_.unpin(*slot.host);
             const bool current = slots_.complete(slot.device);
@@ -92,8 +92,8 @@ void DeviceCache::poll_transfers(bool wait,std::optional<std::uint64_t> through)
     if (error) std::rethrow_exception(error);
 }
 void DeviceCache::reap_transfers() { poll_transfers(false); }
-void DeviceCache::wait_transfers() { poll_transfers(true); }
-void DeviceCache::wait_transfers_coalesced() { if (!transfers_.empty()) transport_.wait_batch(); poll_transfers(true); }
+void DeviceCache::wait_transfers() { if (!transfers_.empty()) transport_.wait_batch(); poll_transfers(true); }
+void DeviceCache::wait_history_ready() { wait_transfers(); }
 void DeviceCache::retain(const std::vector<BlockIdentity> & identities) {
     for (std::uint32_t i = 0; i < slots_.size(); ++i) {
         const auto & entry = slots_.entry(i);
@@ -104,6 +104,105 @@ void DeviceCache::retain(const std::vector<BlockIdentity> & identities) {
         slots_.retire(lease);
         ++stats_.overwritten_blocks;
     }
+}
+void DeviceCache::retain(const std::set<BlockIdentity> & identities) {
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        const auto & entry = slots_.entry(i);
+        if (entry.state == SlotState::free || identities.count(entry.identity)) continue;
+        if (entry.readers || entry.producer) throw std::logic_error("device slot reuse before transfer/attention completion");
+        const auto lease = slots_.lease(i);
+        event("overwrite_available", lease);
+        slots_.retire(lease);
+        ++stats_.overwritten_blocks;
+    }
+}
+const DeviceCache::UploadMember * DeviceCache::upload_member(const BlockIdentity & identity) const {
+    const auto found=std::lower_bound(upload_members_.begin(),upload_members_.end(),identity,
+        [](const UploadMember & member,const BlockIdentity & id) { return member.identity<id; });
+    return found!=upload_members_.end() && found->identity==identity ? &*found : nullptr;
+}
+DeviceCache::PrefetchUploadBatch * DeviceCache::prefetch_upload_batch() {
+    const auto layer=host_.active_layer();
+    if (!layer) return nullptr;
+    const auto position=host_.active_position();
+    if (prefetch_done_layer_==*layer && prefetch_done_position_==position) return nullptr;
+    if (!prefetch_upload_ || prefetch_upload_->layer!=*layer || prefetch_upload_->position!=position) {
+        PrefetchUploadBatch batch{*layer,position,{}, {}, {}};
+        if (trace::enabled()) batch.phase=std::make_shared<trace::Batch>("CPU->GPU Prefetch",*layer,position);
+        batch.identities.insert(host_.prediction_plan().begin(),host_.prediction_plan().end());
+        batch.pending=batch.identities;
+        prefetch_upload_=std::move(batch);
+    }
+    return &*prefetch_upload_;
+}
+void DeviceCache::reconcile_prefetch_upload(const std::vector<BlockIdentity> & keep) {
+    if (!prefetch_upload_) return;
+    const std::set<BlockIdentity> wanted(keep.begin(),keep.end());
+    for (auto it=prefetch_upload_->identities.begin();it!=prefetch_upload_->identities.end();) {
+        if (!wanted.count(*it)) { prefetch_upload_->pending.erase(*it); it=prefetch_upload_->identities.erase(it); }
+        else ++it;
+    }
+}
+bool DeviceCache::prefetch_upload_pending(const BlockIdentity & identity) const {
+    return prefetch_upload_ && prefetch_upload_->pending.count(identity)!=0;
+}
+void DeviceCache::plan_uploads(std::vector<BlockIdentity> identities,bool formal,bool reuse) {
+    if (!transport_.batches_uploads()) return;
+    if (!transport_.fixed_upload_groups()) {
+        upload_plan_formal_=formal;
+        upload_plan_layer_=host_.active_layer().value_or(UINT32_MAX);
+        upload_plan_position_=host_.active_position();
+        return;
+    }
+    if (!std::is_sorted(identities.begin(),identities.end())) std::sort(identities.begin(),identities.end());
+    identities.erase(std::unique(identities.begin(),identities.end()),identities.end());
+    // Blocks still owned by the speculative upload stream are delivered by
+    // Prefetch, not by the formal Load groups. Counting them here would leave
+    // every group waiting for members that will never enter upload_batch().
+    identities.erase(std::remove_if(identities.begin(),identities.end(),[&](const BlockIdentity & id) {
+        return prefetch_upload_pending(id);
+    }),identities.end());
+    if (reuse && formal==upload_plan_formal_ && upload_plan_layer_==host_.active_layer().value_or(UINT32_MAX) &&
+        upload_plan_position_==host_.active_position() && identities.size()==upload_members_.size() &&
+        std::equal(identities.begin(),identities.end(),upload_members_.begin(),
+            [](const BlockIdentity & id,const UploadMember & member) { return id==member.identity; })) return;
+    upload_members_.clear(); upload_members_.reserve(identities.size());
+    upload_groups_.clear(); upload_order_.clear(); ready_upload_groups_.clear(); ready_upload_first_=0;
+    upload_layout_ready_=false;
+    upload_plan_layer_=host_.active_layer().value_or(UINT32_MAX);
+    upload_plan_position_=host_.active_position(); upload_plan_formal_=formal;
+    for (const auto & id:identities) {
+        const auto existing=slots_.find(id);
+        upload_members_.push_back({id,existing?existing->slot:UINT32_MAX,UINT32_MAX,0,{},existing.has_value(),false});
+    }
+}
+// 等槽位分配完成即可固定组边界，不等待 SSD 内容读完，也不重新拼装 KV。
+bool DeviceCache::prepare_upload_layout() {
+    if (upload_layout_ready_) return true;
+    for (auto & member:upload_members_) {
+        const auto host=host_.find(member.identity);
+        if (!host) return false;
+        member.host_slot=host->slot;
+        if (!member.resident) member.slot=member.identity.head*slots_.slots_per_head()+host->slot%host_.slots_per_head();
+    }
+    upload_order_.reserve(upload_members_.size());
+    for (std::uint32_t i=0;i<upload_members_.size();++i) upload_order_.push_back(i);
+    std::sort(upload_order_.begin(),upload_order_.end(),[&](auto a,auto b) { return upload_members_[a].slot<upload_members_[b].slot; });
+    for (std::uint32_t i=0;i<upload_order_.size();++i) {
+        auto & member=upload_members_[upload_order_[i]];
+        const auto & previous=upload_members_[upload_order_[i?i-1:i]];
+        const bool adjacent=i && transport_.coalesces_uploads() &&
+            member.identity.layer==previous.identity.layer &&
+            member.resident==previous.resident && member.slot==previous.slot+1 && member.host_slot==previous.host_slot+1;
+        if (!adjacent) upload_groups_.push_back({i,0,0,false,{}});
+        member.group=static_cast<std::uint32_t>(upload_groups_.size()-1);
+        auto & group=upload_groups_.back();
+        ++group.count;
+        if (!member.resident) ++group.remaining;
+    }
+    for (auto & group:upload_groups_) group.submitted=group.remaining==0;
+    upload_layout_ready_=true;
+    return true;
 }
 SlotLease DeviceCache::upload(const SlotLease & host,const std::shared_ptr<BlockStage> & stage,const std::function<void()> & before_upload) {
     auto existing = slots_.find(host.identity);
@@ -139,7 +238,7 @@ SlotLease DeviceCache::upload(const SlotLease & host,const std::shared_ptr<Block
         const auto & block = host_.block(host);
         if (stage) stage->copy_started(host.identity);
         if (before_upload) before_upload();
-        auto phase = upload_phase(host.identity.layer, !stage);
+        auto phase = upload_phase(host.identity.layer, !stage && !upload_plan_formal_);
         ticket = transport_.upload(device->slot, block);
         transfers_.push_back({ticket, {{host,*device}},stage,std::move(phase)});
         ++stats_.uploads;
@@ -164,8 +263,8 @@ SlotLease DeviceCache::upload(const SlotLease & host,const std::shared_ptr<Block
     return *device;
 }
 // 同批提交已就绪主机块，并保留源槽位直到共享传输回执完成。
-void DeviceCache::upload_batch(const std::vector<SlotLease> & leases,const std::shared_ptr<BlockStage> & stage,
-                               const std::function<void()> & before_upload) {
+void DeviceCache::submit_upload_batch(const std::vector<SlotLease> & leases,const std::shared_ptr<BlockStage> & stage,
+                               const std::function<void()> & before_upload,const PrefetchUploadBatch * prefetch) {
     Transfer transfer{0,{},stage};
     transfer.slots.reserve(leases.size());
     std::vector<DeviceUpload> copies;
@@ -180,9 +279,10 @@ void DeviceCache::upload_batch(const std::vector<SlotLease> & leases,const std::
             const auto & block=host_.block(host);
             // Prefer matching offsets in the pinned and device banks so adjacent
             // blocks can be sent directly with one contiguous transfer.
-            const auto preferred=host.identity.head*slots_.slots_per_head()+host.slot%host_.slots_per_head();
+            const auto * planned=!prefetch && transport_.fixed_upload_groups() && upload_layout_ready_ ? upload_member(host.identity) : nullptr;
+            const auto preferred=planned ? planned->slot : host.identity.head*slots_.slots_per_head()+host.slot%host_.slots_per_head();
             auto device=slots_.acquire_at(host.identity,preferred);
-            if (!device) device=slots_.acquire(host.identity);
+            if (!device && !planned) device=slots_.acquire(host.identity);
             if (!device) throw std::runtime_error("device slot capacity exceeded");
             transfer.slots.push_back({{},*device});
             host_.pin(host);
@@ -193,7 +293,10 @@ void DeviceCache::upload_batch(const std::vector<SlotLease> & leases,const std::
         }
         if (copies.empty()) return;
         if (before_upload) before_upload();
-        transfer.phase = upload_phase(transfer.slots.front().device.identity.layer, !stage);
+        if (prefetch) {
+            transfer.phase=prefetch->phase;
+            if (transfer.phase) transfer.phase->submitted();
+        } else transfer.phase = upload_phase(transfer.slots.front().device.identity.layer, !stage && !upload_plan_formal_);
         transfer.ticket=transport_.upload_batch(copies);
         for (const auto & slot : transfer.slots) event("upload",slot.device);
         transfers_.push_back(std::move(transfer));
@@ -212,6 +315,68 @@ void DeviceCache::upload_batch(const std::vector<SlotLease> & leases,const std::
         if (stage) { try { stage->abort(); } catch (...) {} }
         throw;
     }
+}
+bool DeviceCache::submit_prefetch_uploads(const std::vector<SlotLease> & leases,const std::shared_ptr<BlockStage> & stage,
+                                          const std::function<void()> & before_upload,bool individual) {
+    auto * batch=prefetch_upload_batch();
+    if (!batch) return false;
+    std::vector<SlotLease> selected;
+    selected.reserve(leases.size());
+    for (const auto & lease:leases) if (batch->pending.count(lease.identity)) selected.push_back(lease);
+    if (selected.empty()) {
+        if (!host_.pending_predictions()) {
+            batch->pending.clear();
+            if (batch->pending.empty()) {
+                prefetch_done_layer_=batch->layer;
+                prefetch_done_position_=batch->position;
+                prefetch_upload_.reset();
+            }
+        }
+        return false;
+    }
+    if (individual) {
+        for (const auto & lease:selected) submit_upload_batch({lease},stage,before_upload,batch);
+    } else submit_upload_batch(selected,stage,before_upload,batch);
+    for (const auto & lease:selected) batch->pending.erase(lease.identity);
+    if (!host_.pending_predictions()) batch->pending.clear();
+    if (batch->pending.empty()) {
+        prefetch_done_layer_=batch->layer;
+        prefetch_done_position_=batch->position;
+        prefetch_upload_.reset();
+    }
+    return true;
+}
+void DeviceCache::upload_batch(const std::vector<SlotLease> & leases,const std::shared_ptr<BlockStage> & stage,
+                               const std::function<void()> & before_upload) {
+    if (!transport_.fixed_upload_groups()) { submit_upload_batch(leases,stage,before_upload); return; }
+    if (!prepare_upload_layout()) throw std::logic_error("formal upload plan has unallocated host slots");
+    for (const auto & lease:leases) {
+        const auto * planned=upload_member(lease.identity);
+        if (!planned) throw std::logic_error("ready upload block is outside its fixed plan");
+        auto & member=upload_members_[static_cast<std::size_t>(planned-upload_members_.data())];
+        if (member.received) continue;
+        if (member.resident) {
+            if (stage) (void) upload(lease,stage,before_upload);
+            member.received=true;
+            continue;
+        }
+        auto & group=upload_groups_[member.group];
+        if (stage) group.stage=stage;
+        member.ready=lease; member.received=true;
+        if (--group.remaining==0) ready_upload_groups_.push_back(member.group);
+    }
+    while (ready_upload_first_<ready_upload_groups_.size()) {
+        auto & group=upload_groups_[ready_upload_groups_[ready_upload_first_]];
+        std::vector<SlotLease> ready;
+        ready.reserve(group.count);
+        for (auto i=group.first;i<group.first+group.count;++i) {
+            const auto & member=upload_members_[upload_order_[i]];
+            if (!member.resident) ready.push_back(*member.ready);
+        }
+        submit_upload_batch(ready,group.stage,before_upload);
+        group.submitted=true; ++ready_upload_first_;
+    }
+    ready_upload_groups_.clear(); ready_upload_first_=0;
 }
 std::optional<SlotLease> DeviceCache::prefix(const BlockIdentity & identity) const {
     std::optional<SlotLease> best;
@@ -263,17 +428,23 @@ void DeviceCache::prefetch_ready(const std::function<void()> & before_upload,boo
     if (!attention_.empty()) throw std::logic_error("prefetch upload while device attention still owns slots");
     poll_transfers(false);
     const auto ready = host_.ready();
-    std::vector<BlockIdentity> identities;
-    for (const auto & lease : ready) identities.push_back(lease.identity);
-    // Transfers from an earlier prefetch pass still own both endpoints.
-    for (const auto & transfer : transfers_) for (const auto & slot : transfer.slots) identities.push_back(slot.device.identity);
-    retain(identities);
     if (transport_.batches_uploads()) {
-        if (individual) {
-            for (const auto & lease:ready) upload_batch({lease},{},before_upload);
-        } else upload_batch(ready,{},before_upload);
+        auto * batch=prefetch_upload_batch();
+        if (!batch) return;
+        if (!batch->retained) {
+            auto identities=batch->identities;
+            // Transfers from an earlier prefetch pass still own both endpoints.
+            for (const auto & transfer : transfers_) for (const auto & slot : transfer.slots) identities.insert(slot.device.identity);
+            retain(identities);
+            batch->retained=true;
+        }
+        (void) submit_prefetch_uploads(ready,{},before_upload,individual);
         return;
     }
+    std::vector<BlockIdentity> identities;
+    for (const auto & lease : ready) identities.push_back(lease.identity);
+    for (const auto & transfer : transfers_) for (const auto & slot : transfer.slots) identities.push_back(slot.device.identity);
+    retain(identities);
     for (const auto & lease : ready) {
         const auto existing=slots_.find(lease.identity);
         if (transport_.aliases_host_slots() && existing && existing->slot%slots_.slots_per_head()==slots_.slots_per_head()-1) continue;
@@ -309,7 +480,10 @@ void DeviceCache::begin_stage(const std::vector<BlockIdentity> & identities,std:
     } else {
         wait_transfers();
     }
+    if (transport_.batches_uploads()) (void) prefetch_upload_batch();
+    reconcile_prefetch_upload(keep);
     retain(keep);
+    keep.resize(identities.size()); plan_uploads(std::move(keep),true);
 }
 void DeviceCache::stage_ready(const SlotLease & lease,const std::shared_ptr<BlockStage> & stage,const std::function<void()> & before_upload) {
     if (!attention_.empty()) throw std::logic_error("streamed upload while attention owns slots");
@@ -325,7 +499,8 @@ void DeviceCache::stage_ready(const SlotLease & lease,const std::shared_ptr<Bloc
 void DeviceCache::stage_ready_completion(const SlotLease & lease,const std::shared_ptr<BlockStage> & stage,const std::function<void()> & before_upload) {
     if (!transport_.batches_uploads()) { stage_ready(lease,stage,before_upload); return; }
     if (!attention_.empty()) throw std::logic_error("completion upload while attention owns slots");
-    upload_batch({lease},stage,before_upload);
+    if (submit_prefetch_uploads({lease},stage,before_upload,true)) return;
+    submit_upload_batch({lease},stage,before_upload);
 }
 void DeviceCache::stage_ready_batch(const std::vector<SlotLease> & leases,const std::shared_ptr<BlockStage> & stage,const std::function<void()> & before_upload) {
     if (!transport_.batches_uploads()) {
@@ -334,7 +509,11 @@ void DeviceCache::stage_ready_batch(const std::vector<SlotLease> & leases,const 
     }
     if (!attention_.empty()) throw std::logic_error("batched upload while attention owns slots");
     poll_transfers(false);
-    upload_batch(leases,stage,before_upload);
+    std::vector<SlotLease> predicted,missing;
+    predicted.reserve(leases.size()); missing.reserve(leases.size());
+    for (const auto & lease:leases) (prefetch_upload_pending(lease.identity)?predicted:missing).push_back(lease);
+    if (!predicted.empty()) (void) submit_prefetch_uploads(predicted,stage,before_upload);
+    if (!missing.empty()) upload_batch(missing,stage,before_upload);
 }
 // 把逻辑 token 位置映射为显存槽位和掩码，保留当前 attention 的读租约。
 std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_leases, const std::vector<HeadSelection> & selection,
@@ -386,6 +565,7 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
         }
         if (last_tail!=transfers_.end()) poll_transfers(true,last_tail->ticket);
     } else wait_transfers();
+    const auto historical_count=actual.size();
     std::vector<BlockIdentity> current_ids;
     if (current) for (std::uint32_t h=0;h<geometry_.heads;++h) {
         const BlockIdentity id{current->layer,h,current->position/geometry_.block_tokens,current->position%geometry_.block_tokens+1};
@@ -394,6 +574,7 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
         else if (const auto old=prefix(id)) actual.push_back(old->identity);
     }
     retain(actual);
+    actual.resize(historical_count); plan_uploads(std::move(actual),true,true);
     std::vector<SlotLease> used;
     std::vector<SlotLease> batched;
     for (const auto & host:host_leases) {
@@ -428,6 +609,7 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
     for (std::uint32_t head = 0; head < geometry_.heads; ++head) {
         if (selection[head].positions.empty()) throw std::invalid_argument("empty device attention selection");
         auto found = used.end();
+        std::uint32_t global_rank = 0;
         for (const auto position : selection[head].positions) {
             const auto key = std::make_pair(head, position / geometry_.block_tokens);
             if (found == used.end() || block_key(*found) != key) {
@@ -440,9 +622,16 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
             const auto row = (found->slot % slots_.slots_per_head()) * geometry_.block_tokens + position % geometry_.block_tokens;
             for (auto q = head * group; q < (head + 1) * group; ++q) mask[static_cast<std::size_t>(q) * tokens + row] = 0;
             const auto distance = selection[head].positions.back() - position;
-            if (distance < local_window) {
-                mask[marker_offset + static_cast<std::size_t>(head) * tokens + row] =
-                    to_half(static_cast<float>(local_window - distance));
+            if (local_window) {
+                if (distance < local_window) {
+                    mask[marker_offset + static_cast<std::size_t>(head) * tokens + row] =
+                        to_half(static_cast<float>(local_window - distance));
+                } else {
+                    // Historical rows are a set logically. Number them in selection
+                    // order so attention reduction does not depend on SSD/copy order.
+                    mask[marker_offset + static_cast<std::size_t>(head) * tokens + row] =
+                        to_half(-static_cast<float>(++global_rank));
+                }
             }
         }
     }
@@ -481,9 +670,10 @@ std::vector<std::uint32_t> DeviceCache::current_slots(CurrentBlock current) cons
     }
     return result;
 }
-bool DeviceCache::attention_complete(std::uint64_t epoch) {
+bool DeviceCache::attention_complete(std::uint64_t epoch,bool uploads_acknowledged) {
     if (epoch != epoch_ || attention_.empty()) { ++stats_.stale_events; return false; }
-    for (const auto & lease : attention_) if (slots_.entry(lease.slot).producer) throw std::logic_error("attention completion precedes upload acknowledgment");
+    if (!uploads_acknowledged)
+        for (const auto & lease : attention_) if (slots_.entry(lease.slot).producer) throw std::logic_error("attention completion precedes upload acknowledgment");
     auto completed = std::move(attention_);
     attention_.clear();
     std::exception_ptr error;

@@ -210,8 +210,7 @@ void Prefetcher::event(const char * name, const SlotLease & lease) {
            << ",\"version\":" << lease.identity.version << ",\"slot\":" << lease.slot << ",\"generation\":" << lease.generation << "}\n";
     if (!trace_) { failed_ = true; throw std::runtime_error("prefetch trace write failed"); }
 }
-void Prefetcher::pump() {
-    pump_predictions();
+void Prefetcher::pump_reads() {
     while (!queued_.empty()) {
         const auto next=std::min_element(queued_.begin(),queued_.end(),[](const Job & a,const Job & b) { return a.dispatch.before(b.dispatch); });
         const auto job = *next;
@@ -236,22 +235,27 @@ void Prefetcher::pump() {
         if (observer.stage && observer.lease==job.lease) observer.stage->read_started(job.lease.identity);
         event("read_submit",job.lease);
     }
+}
+void Prefetcher::pump() {
+    pump_predictions();
+    pump_reads();
     try { pump_store(); }
     catch (...) { failed_ = true; throw; }
     reader_->flush();
 }
 void Prefetcher::issue(const SlotLease & lease, std::uint32_t prefix, ReadDispatch dispatch,bool dispatch_now,
-                      const std::shared_ptr<trace::Batch> & phase) {
+                      const std::shared_ptr<trace::Batch> & phase,bool predicted) {
     const auto & id = lease.identity;
     const auto segments = store_.plan_read(id.layer, id.head, id.block, blocks_[lease.slot], prefix);
     if (blocks_[lease.slot].version != id.version) throw std::logic_error("read plan version changed before submission");
     pending_[lease.slot] = segments.size();
-    for (const auto & segment : segments) queued_.push_back({lease, segment, dispatch, phase ? phase : read_phase_});
+    for (const auto & segment : segments) queued_.push_back({lease, segment, dispatch, phase ? phase : read_phase_,predicted});
     if (segments.empty()) { slots_.complete(lease); read_complete(lease,"host_forwarded"); event("ready", lease); }
     if (dispatch_now) pump();
 }
 void Prefetcher::pump_predictions() {
     if (failed_) return;
+    bool dispatched=false;
     for (auto it=predictions_.begin();it!=predictions_.end();) {
         auto lease=slots_.find(it->identity);
         if (!lease) {
@@ -259,29 +263,39 @@ void Prefetcher::pump_predictions() {
             if (!lease) { ++it; continue; }
             stages_[lease->slot]={*lease,{}};
             upload_order_[lease->slot]=it->copy;
-            issue(*lease,0,it->read,false,it->phase);
+            issue(*lease,0,it->read,false,it->phase,true);
             event("predict",*lease);
+            // Submit the highest-priority ready read before admitting the rest
+            // of the speculative batch; later planning must not delay I/O.
+            if (!dispatched && !queued_.empty()) {
+                pump_reads();
+                dispatched=true;
+            }
         } else upload_order_[lease->slot]=it->copy;
         ++stats_.predicted_blocks;
         it=predictions_.erase(it);
     }
 }
-SlotLease Prefetcher::load(const BlockIdentity & id, ReadDispatch dispatch,const std::shared_ptr<BlockStage> & stage) {
+SlotLease Prefetcher::load(const BlockIdentity & id, ReadDispatch dispatch,const std::shared_ptr<BlockStage> & stage,bool predicted,
+                           const std::shared_ptr<trace::Batch> & phase) {
     auto lease = slots_.acquire(id);
     while (!lease) {
         if (requests_.empty() && queued_.empty()) throw std::runtime_error("host slot capacity held by readers or required blocks");
         poll(true);
         lease = slots_.acquire(id);
     }
-    issue_missing(*lease, dispatch, stage, true);
+    issue_missing(*lease, dispatch, stage, true,phase,predicted);
     return *lease;
 }
-void Prefetcher::issue_missing(const SlotLease & lease, ReadDispatch dispatch, const std::shared_ptr<BlockStage> & stage, bool dispatch_now) {
+void Prefetcher::issue_missing(const SlotLease & lease, ReadDispatch dispatch, const std::shared_ptr<BlockStage> & stage, bool dispatch_now,
+                               const std::shared_ptr<trace::Batch> & phase,bool predicted) {
     stages_[lease.slot] = {lease, stage};
     upload_order_[lease.slot] = dispatch;
-    issue(lease, 0, dispatch, dispatch_now);
-    ++stats_.missing_blocks;
-    event("missing", lease);
+    issue(lease, 0, dispatch, dispatch_now,phase,predicted);
+    if (!predicted) {
+        ++stats_.missing_blocks;
+        event("missing", lease);
+    }
 }
 void Prefetcher::promote(const SlotLease & lease, ReadDispatch dispatch) {
     for (auto & job:queued_) if (job.lease==lease && dispatch.before(job.dispatch)) job.dispatch=dispatch;
@@ -314,7 +328,7 @@ bool Prefetcher::selected(std::uint64_t block) const {
     const auto local_first = budget_.recent_start(g, position_);
     return position_+1>budget_.total && first<local_first && first+g.block_tokens>budget_.initial;
 }
-void Prefetcher::retire(const SlotLease & lease) {
+void Prefetcher::retire(const SlotLease & lease,bool flush) {
     if (!slots_.matches(lease)) return;
     if (slots_.entry(lease.slot).state != SlotState::retiring) event("unused", lease);
     if (slots_.retire(lease)) return;
@@ -324,15 +338,17 @@ void Prefetcher::retire(const SlotLease & lease) {
     }
     for (const auto & pair : requests_) if (pair.second.lease == lease) reader_->cancel(pair.first);
     if (pending_[lease.slot] == 0) slots_.complete(lease);
-    reader_->flush();
+    if (flush) reader_->flush();
 }
-void Prefetcher::poll(bool wait,const ReadyBlock & ready) {
+void Prefetcher::poll(bool wait,const ReadyBlock & ready,std::size_t max_completions) {
     reader_->acknowledge_notifications();
     pump();
     ReadCompletion completion{};
     bool first = true;
-    while (reader_->poll(completion, wait && first)) {
+    std::size_t completed = 0;
+    while ((!max_completions || completed < max_completions) && reader_->poll(completion, wait && first)) {
         first = false;
+        ++completed;
         if (complete_store(completion)) { pump(); continue; }
         const auto found = requests_.find(completion.id);
         if (found == requests_.end()) { ++stats_.stale_completions; continue; }
@@ -371,8 +387,15 @@ void Prefetcher::wait_reads() {
     check();
     while (pending_reads()) poll(true);
 }
+bool Prefetcher::pending_predictions() const {
+    if (!predictions_.empty()) return true;
+    for (const auto & job:queued_) if (job.predicted) return true;
+    for (const auto & item:requests_) if (item.second.predicted && slots_.matches(item.second.lease) &&
+        slots_.entry(item.second.lease.slot).state!=SlotState::retiring) return true;
+    return false;
+}
 // 根据该层历史选择准备预测请求；主机槽位与请求数量受工作区容量限制。
-void Prefetcher::begin(std::uint32_t layer, std::uint64_t position) {
+void Prefetcher::begin(std::uint32_t layer, std::uint64_t position,const std::vector<BlockIdentity> & retained) {
     check();
     const auto & g = store_.geometry();
     if (layer >= g.layers || position >= g.capacity_tokens || store_.length(layer) != position) throw std::invalid_argument("prefetch begin position mismatch");
@@ -381,6 +404,9 @@ void Prefetcher::begin(std::uint32_t layer, std::uint64_t position) {
     if (!defer_prediction_slots_) for (std::uint32_t i = 0; i < slots_.size(); ++i) {
         if (slots_.entry(i).readers) throw std::logic_error("host slots still held by a transfer");
     }
+    auto preserved=retained;
+    std::sort(preserved.begin(),preserved.end());
+    preserved.erase(std::unique(preserved.begin(),preserved.end()),preserved.end());
     predictions_.clear();
     layer_ = layer;
     position_ = position;
@@ -400,10 +426,20 @@ void Prefetcher::begin(std::uint32_t layer, std::uint64_t position) {
         }
         for (const auto id : ids) predicted.push_back({layer, head, id, std::min<std::uint64_t>(g.block_tokens, position - id * g.block_tokens)});
     }
+    auto retained_prediction=predicted;
+    std::sort(retained_prediction.begin(),retained_prediction.end());
+    bool retired=false;
     for (std::uint32_t i = 0; i < slots_.size(); ++i) {
         const auto lease = slots_.lease(i);
-        if (slots_.entry(i).state != SlotState::free && std::find(predicted.begin(), predicted.end(), lease.identity) == predicted.end()) retire(lease);
+        if (slots_.entry(i).state != SlotState::free &&
+            !std::binary_search(retained_prediction.begin(),retained_prediction.end(),lease.identity) &&
+            !std::binary_search(preserved.begin(),preserved.end(),lease.identity)) {
+            retire(lease,false);
+            retired=true;
+        }
     }
+    if (retired) reader_->flush();
+    prediction_plan_=predicted;
     const auto priority=[&](const BlockIdentity & id) {
         const auto & history=history_[layer][id.head];
         return selected(id.block) && std::find(history.begin(),history.end(),id.block)!=history.end() ? ReadPriority::selected : ReadPriority::deterministic;
@@ -423,7 +459,7 @@ void Prefetcher::begin(std::uint32_t layer, std::uint64_t position) {
     else for (const auto & job : ordered) {
         auto lease = slots_.find(job.identity);
         if (!lease) {
-            lease = load(job.identity, job.read);
+            lease = load(job.identity, job.read,{},true);
             event("predict", *lease);
         }
         upload_order_[lease->slot] = job.copy;
@@ -432,23 +468,16 @@ void Prefetcher::begin(std::uint32_t layer, std::uint64_t position) {
     pump();
 }
 std::vector<SlotLease> Prefetcher::resolve(std::uint32_t layer, std::uint64_t position, const std::vector<HeadSelection> & actual) {
-    return resolve_impl(layer, position, actual, false);
+    return resolve_impl(layer, position, actual, false, false);
 }
 std::vector<SlotLease> Prefetcher::resolve_history(std::uint32_t layer, std::uint64_t position, const std::vector<HeadSelection> & actual,
                                                 const StagePlan & plan, const ReadyBlock & ready, const StageFactory & factory,
                                                 bool keep_tail, const ReadyBatch & batch, bool admit_before_stage, bool per_completion) {
-    auto past = actual;
-    for (auto & head : past) {
-        if (!head.positions.empty() && head.positions.back() == position) head.positions.pop_back();
-        if (keep_tail && position%store_.geometry().block_tokens && (head.positions.empty() || head.positions.back()<position-1)) {
-            head.positions.push_back(position-1);
-        }
-    }
-    return resolve_impl(layer, position, past, true, plan, ready, factory, batch, admit_before_stage, per_completion);
+    return resolve_impl(layer, position, actual, true, keep_tail, plan, ready, factory, batch, admit_before_stage, per_completion);
 }
 // 把正式需求和预测结果对齐：保留命中、处理版本变化、补读缺失并通知上传方。
 std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64_t position,
-                                            const std::vector<HeadSelection> & actual, bool historical,
+                                            const std::vector<HeadSelection> & actual, bool historical, bool keep_tail,
                                             const StagePlan & plan, const ReadyBlock & ready,const StageFactory & factory,
                                             const ReadyBatch & batch, bool admit_before_stage, bool per_completion) {
     check();
@@ -458,17 +487,25 @@ std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64
     if (layer_ != layer || position_ != position || actual.size() != g.heads || store_.length(layer) != available) {
         throw std::invalid_argument("prefetch resolve identity mismatch");
     }
+    // Formal correction temporarily replaces read_phase_ with Load. Preserve
+    // the active prediction batch so late predicted hits remain Prefetch.
+    const auto prediction_phase=read_phase_;
     trace::BatchContext phase(read_phase_, "SSD->CPU Load", layer, position);
     std::vector<BlockWork> by_identity;
     const auto local_first=position+1-std::min<std::uint64_t>(budget_.local,position+1);
     for (std::uint32_t head = 0; head < g.heads; ++head) {
         const auto & positions = actual[head].positions;
-        if ((!historical && positions.empty()) || positions.size() > budget_.total || (!positions.empty() && positions.back() >= available) ||
-            !std::is_sorted(positions.begin(), positions.end()) || std::adjacent_find(positions.begin(), positions.end()) != positions.end()) {
+        const bool drop_current = historical && !positions.empty() && positions.back() == position;
+        const auto count = positions.size() - static_cast<std::size_t>(drop_current);
+        const bool have_last = count != 0;
+        const auto last = have_last ? positions[count - 1] : 0;
+        const bool append_tail = keep_tail && position%g.block_tokens && (!have_last || last<position-1);
+        if ((!historical && positions.empty()) || count + static_cast<std::size_t>(append_tail)>budget_.total ||
+            (have_last && last >= available)) {
             throw std::invalid_argument("invalid actual prefetch selection");
         }
         const auto first=by_identity.size();
-        for (const auto p : positions) {
+        const auto add=[&](std::uint64_t p) {
             const auto block=p/g.block_tokens;
             if (by_identity.size()==first || by_identity.back().identity.block!=block) {
                 by_identity.push_back({{layer,head,block,std::min<std::uint64_t>(g.block_tokens,available-block*g.block_tokens)}});
@@ -476,7 +513,9 @@ std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64
             if (position+1>budget_.total && p>=budget_.initial && p<local_first) {
                 by_identity.back().priority=ReadPriority::correction_selected;
             }
-        }
+        };
+        for (std::size_t i=0;i<count;++i) add(positions[i]);
+        if (append_tail) add(position-1);
         if (by_identity.size()-first>slots_.slots_per_head()) throw std::invalid_argument("actual selection exceeds slots_per_head");
     }
     const auto find_block=[&](const BlockIdentity & id) {
@@ -495,34 +534,66 @@ std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64
     if (factory) {
         stage=factory(work);
         if (!stage) throw std::logic_error("empty block stage from factory");
-        const auto ordered=stage->read_order();
-        auto check_order=ordered,check_needed=needed;
-        std::sort(check_order.begin(),check_order.end()); std::sort(check_needed.begin(),check_needed.end());
-        if (check_order!=check_needed) throw std::logic_error("block stage changed required membership");
-        needed=ordered;
+        needed=stage->read_order();
     }
     const auto dispatch=[&](const BlockIdentity & id) {
         return stage?stage->dispatch(id):ReadDispatch{find_block(id)->priority};
     };
+    // Keep the speculative identity even when this block has not won a host
+    // slot yet. Formal correction of such a late hit is still Prefetch, not a
+    // second SSD->CPU Load.
+    const std::set<BlockIdentity> predicted(prediction_plan_.begin(),prediction_plan_.end());
+    const auto predicted_phase=[&](const BlockIdentity & id) {
+        return predicted.count(id)!=0 ? prediction_phase : std::shared_ptr<trace::Batch>{};
+    };
     // Formal selection owns admission now. It will issue the required blocks
     // with correction keys, rather than filling freed slots with stale guesses.
     predictions_.clear();
-    // Promote all existing required jobs before waiting for any old producer.
-    for (const auto & id:needed) {
-        const auto lease=slots_.find(id);
-        if (!lease) {
-            if (const auto old=prefix(id)) promote(*old,dispatch(id));
-            continue;
-        }
-        stages_[lease->slot]={*lease,stage};
-        upload_order_[lease->slot] = stage ? stage->copy_dispatch(id) : dispatch(id);
-        if (stage) {
-            if (slots_.entry(lease->slot).state!=SlotState::loading) read_complete(*lease,"host_resident");
-            else if (std::any_of(requests_.begin(),requests_.end(),[&](const auto & item) { return item.second.lease==*lease; })) stage->read_started(id,"inflight_at_plan");
-        }
-        promote(*lease,dispatch(id));
-    }
     if (plan && !admit_before_stage) plan(needed);
+    std::map<BlockIdentity, SlotLease> admitted;
+    bool retired=false;
+    bool dispatched=false;
+    if (admit_before_stage) {
+        // Submit the first admissible formal read before the bulk hit-promotion
+        // work. If its head is full, retire only enough stale predictions to
+        // obtain one slot; the remaining stale jobs are cleaned after dispatch.
+        for (const auto & id : needed) {
+            if (slots_.find(id)) continue;
+            if (const auto old=prefix(id)) {
+                while (slots_.entry(old->slot).state == SlotState::loading) poll(true);
+                const auto count = blocks_[old->slot].valid_tokens;
+                auto lease = slots_.refresh(*old, id);
+                admitted.emplace(id, lease);
+                stages_[lease.slot]={lease,stage};
+                upload_order_[lease.slot] = dispatch(id);
+                issue(lease, count,dispatch(id),true,predicted_phase(id),predicted.count(id)!=0);
+                ++stats_.refreshed_blocks;
+                event("refresh", lease);
+                dispatched=true;
+                break;
+            }
+            auto lease = slots_.acquire(id);
+            if (!lease) {
+                const auto first=id.head*slots_.slots_per_head();
+                for (auto i=first; i<first+slots_.slots_per_head() && !lease; ++i) {
+                    if (slots_.entry(i).state==SlotState::free || slots_.entry(i).state==SlotState::retiring) continue;
+                    const auto old=slots_.lease(i);
+                    const auto match=find_block(old.identity);
+                    if (match!=by_identity.end() && match->identity.layer==old.identity.layer &&
+                        match->identity.head==old.identity.head && match->identity.block==old.identity.block) continue;
+                    ++stats_.unused_blocks;
+                    retire(old,false);
+                    retired=true;
+                    lease=slots_.acquire(id);
+                }
+            }
+            if (!lease) continue;
+            admitted.emplace(id, *lease);
+            issue_missing(*lease, dispatch(id), stage, true,predicted_phase(id),predicted.count(id)!=0);
+            dispatched=true;
+            break;
+        }
+    }
     for (std::uint32_t i = 0; i < slots_.size(); ++i) {
         const auto lease = slots_.lease(i);
         if (slots_.entry(i).state==SlotState::free || slots_.entry(i).state==SlotState::retiring) continue;
@@ -530,23 +601,44 @@ std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64
         const auto match=find_block(id);
         if (match==by_identity.end() || match->identity.layer!=id.layer || match->identity.head!=id.head || match->identity.block!=id.block) {
             ++stats_.unused_blocks;
-            retire(lease);
+            retire(lease,false);
+            retired=true;
         }
     }
-    std::map<BlockIdentity, SlotLease> admitted;
+    // Promote all existing required jobs after the first formal read is in the
+    // reader queue; none of these promotions adds a new dependency or wait.
+    for (const auto & id:needed) {
+        const auto lease=slots_.find(id);
+        if (!lease) {
+            if (const auto old=prefix(id)) promote(*old,dispatch(id));
+            continue;
+        }
+        const bool first_issued=admitted.find(id)!=admitted.end();
+        if (!first_issued) {
+            stages_[lease->slot]={*lease,stage};
+            if (stage) {
+                if (slots_.entry(lease->slot).state!=SlotState::loading) read_complete(*lease,"host_resident");
+                else if (std::any_of(requests_.begin(),requests_.end(),[&](const auto & item) { return item.second.lease==*lease; })) stage->read_started(id,"inflight_at_plan");
+            }
+        }
+        upload_order_[lease->slot] = stage ? stage->copy_dispatch(id) : dispatch(id);
+        promote(*lease,dispatch(id));
+    }
     if (admit_before_stage) {
         // Only start reads into free host slots while earlier uploads may still
         // be using other slots. Refreshing a prefix can wait for those copies.
         for (const auto & id : needed) {
-            if (slots_.find(id) || prefix(id)) continue;
+            if (admitted.find(id)!=admitted.end() || slots_.find(id) || prefix(id)) continue;
             const auto lease = slots_.acquire(id);
             if (!lease) continue;
             admitted.emplace(id, *lease);
-            issue_missing(*lease, dispatch(id), stage, false);
+            issue_missing(*lease, dispatch(id), stage, !dispatched,predicted_phase(id),predicted.count(id)!=0);
+            dispatched=true;
         }
         if (!admitted.empty()) pump();
         if (plan) plan(needed);
     }
+    if (retired && !dispatched) reader_->flush();
     std::vector<SlotLease> result;
     for (const auto & id : needed) {
         if (const auto it = admitted.find(id); it != admitted.end()) {
@@ -564,11 +656,11 @@ std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64
                 lease = slots_.refresh(*old, id);
                 stages_[lease->slot]={*lease,stage};
                 upload_order_[lease->slot] = dispatch(id);
-                issue(*lease, count,dispatch(id));
+                issue(*lease, count,dispatch(id),true,predicted_phase(id),predicted.count(id)!=0);
                 ++stats_.refreshed_blocks;
                 event("refresh", *lease);
             } else {
-                lease = load(id,dispatch(id),stage);
+                lease = load(id,dispatch(id),stage,predicted.count(id)!=0,predicted_phase(id));
             }
         }
         result.push_back(*lease);

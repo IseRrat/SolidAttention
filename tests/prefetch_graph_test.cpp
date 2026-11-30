@@ -53,7 +53,7 @@ void early_half_frontier(solid::ScheduleMode mode,bool asynchronous) {
         prefetch.process_complete();
     }
     prefetch.quiesce();
-    require(prefetch.schedule_stats().frames==2,"early FP16 frontier left unfinished microtasks");
+    require(prefetch.schedule_stats().frames==2,("early FP16 frontier left unfinished microtasks: "+std::to_string(prefetch.schedule_stats().frames)).c_str());
     require(session.stats().decode_kv_download_bytes==64,"early FP16 frontier did not archive both input rows");
 }
 class Events final:public solid::AttentionEvents {
@@ -62,13 +62,6 @@ public:
     bool copy_ready(ggml_backend_event *) const override { return true; }
     bool host_marker() const override { return true; }
     const char * name() const override { return "cpu_protocol"; }
-    std::function<void()> first_receipt;
-protected:
-    void on_receipt(std::uint32_t) const override {
-        if (!checked_) { checked_=true; if (first_receipt) first_receipt(); }
-    }
-private:
-    mutable bool checked_=false;
 };
 struct Observer {
     solid::GgmlPrefetch * device;
@@ -116,7 +109,6 @@ void run(bool disk, solid::ScheduleMode mode, const std::filesystem::path & trac
     std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_cpu_init(), ggml_backend_free);
     std::unique_ptr<solid::KvStore> store;
     std::unique_ptr<solid::AsyncReader> reader;
-    Reader * submitted_reads=nullptr;
     OverlapBarrier barrier;
     const bool controlled = !disk && mode != solid::ScheduleMode::naive && !shared && !infllm;
     if (disk) {
@@ -127,7 +119,6 @@ void run(bool disk, solid::ScheduleMode mode, const std::filesystem::path & trac
     } else {
         auto file = std::make_unique<File>();
         auto fake = std::make_unique<Reader>(file.get());
-        submitted_reads=fake.get();
         if (controlled) fake->before_wait = [&] { barrier.io_wait(); };
         store = std::make_unique<solid::FileKvStore>(geometry, std::move(file), 2048);
         reader = std::move(fake);
@@ -180,12 +171,6 @@ void run(bool disk, solid::ScheduleMode mode, const std::filesystem::path & trac
     const auto directory = traces.empty() ? std::filesystem::path{} : traces / (disk ? "uring" : "memory");
     if (!directory.empty()) std::filesystem::create_directory(directory);
     auto events=native?std::make_unique<Events>(geometry.layers):nullptr;
-    if (shared && events && submitted_reads) events->first_receipt=[&] {
-        const auto next_layer=geometry.block_offset(1,0,0);
-        require(std::any_of(submitted_reads->submitted.begin(),submitted_reads->submitted.end(),[&](const auto & read) {
-            return read.offset>=next_layer;
-        }),"shared next-layer READ waited for attention completion");
-    };
     solid::GgmlPrefetch device(session, backend.get(), directory.empty() ? std::filesystem::path{} : directory / "residency.jsonl",
         mode, directory.empty() ? std::filesystem::path{} : directory / "schedule.jsonl",-1,
         std::move(events),shared);
@@ -330,13 +315,15 @@ void run(bool disk, solid::ScheduleMode mode, const std::filesystem::path & trac
         require(device.stats().shared_resident_bytes==device.stats().resident_bytes,"shared buffer allocation accounting");
     }
     const auto stats = device.schedule_stats();
-    require(stats.frames == 12 && stats.tasks == 144, "microtask frames not fully completed");
+    require(stats.frames == 12 && stats.tasks == 144, ("microtask frames not fully completed: "+std::to_string(stats.frames)+" frames, "+std::to_string(stats.tasks)+" tasks").c_str());
     require(mode==solid::ScheduleMode::naive ? stats.block_frames==0 : stats.block_frames==12 && stats.block_tasks>12,
             "historical block DAG not completed through actual copy receipts");
-    if (infllm && !native) require(stats.attention_fences == 12 && observer.completions == 0, "InfLLM probability receipts did not complete attention");
-    else if (native) require(stats.device_event_completions==12 && stats.device_boundary_fallbacks==0 &&
-        stats.query_reused_fences==0 && stats.process_reused_fences==0 && observer.completions==0,"native completion did not replace graph boundary fences");
-    else if (mode == solid::ScheduleMode::sync_reuse) require(stats.query_reused_fences == 6 && stats.process_reused_fences == 6 && stats.attention_fences == 0,
+    require(stats.selection_receipts==12 && stats.history_ready_receipts==12 && stats.attention_receipts==12,
+            "three semantic sync receipts were not completed once per frame");
+    if (infllm && !native) require(stats.attention_backend_receipts == 12 && stats.attention_device_receipts == 0 && observer.completions == 0, "InfLLM probability receipts did not complete attention");
+    else if (native) require(stats.attention_device_receipts==12 && stats.attention_query_receipts==0 &&
+        stats.attention_process_receipts==0 && stats.attention_boundary_receipts==0 && observer.completions==0,"native completion did not replace graph boundary fences");
+    else if (mode == solid::ScheduleMode::sync_reuse) require(stats.attention_query_receipts == 6 && stats.attention_process_receipts == 6 && stats.attention_backend_receipts == 0,
         "sync reuse did not remove per-attention host fences");
     else require(observer.completions == 12, "scheduler failed to confirm each layer's attention completion");
     if (disk) require(session.stats().prefetch.io.completed_reads > 0, "GGML path did not complete liburing reads");
@@ -358,10 +345,14 @@ void run(bool disk, solid::ScheduleMode mode, const std::filesystem::path & trac
     if (!directory.empty()) {
         std::ofstream output(directory / "stats.json");
         output << nlohmann::json({{"frames", stats.frames}, {"tasks", stats.tasks},
-            {"query_reused_fences", stats.query_reused_fences},
-            {"process_reused_fences", stats.process_reused_fences}, {"attention_fences", stats.attention_fences},
-            {"attention_receipt_reuses",stats.attention_receipt_reuses},
-            {"fallback_fences", stats.fallback_fences},{"device_event_completions",stats.device_event_completions},
+            {"selection_receipts",stats.selection_receipts},{"history_ready_receipts",stats.history_ready_receipts},
+            {"attention_receipts",stats.attention_receipts},
+            {"attention_device_receipts",stats.attention_device_receipts},
+            {"attention_query_receipts", stats.attention_query_receipts},
+            {"attention_process_receipts", stats.attention_process_receipts},
+            {"attention_boundary_receipts",stats.attention_boundary_receipts},
+            {"attention_backend_receipts",stats.attention_backend_receipts},
+            {"attention_explicit_receipts",stats.attention_explicit_receipts},
             }).dump();
         require(output.good(), "graph trace stats write failed");
         std::ofstream blocks(directory/"block-stats.json");

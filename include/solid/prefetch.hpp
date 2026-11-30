@@ -71,8 +71,9 @@ public:
                std::unique_ptr<AsyncReader> reader, const std::filesystem::path & trace = {}, bool prefetch_ahead = true);
     ~Prefetcher();
     void bind_shared_blocks(const std::vector<Half *> & addresses, std::shared_ptr<void> owner,bool defer_prediction_slots=false);
-    // 用上一轮选块历史预测本层需求，开始异步读盘。
-    void begin(std::uint32_t layer, std::uint64_t position);
+    // 用上一轮选块历史预测本层需求，开始异步读盘。retained 是上一帧仍需
+    // 读取的主机块；提前预取时保留这些租约，只回收其余槽位。
+    void begin(std::uint32_t layer, std::uint64_t position,const std::vector<BlockIdentity> & retained={});
     std::vector<SlotLease> resolve(std::uint32_t layer, std::uint64_t position, const std::vector<HeadSelection> & actual);
     // 核对正式历史选块；每批读完后通过 ready/batch 回调交给上传方。
     std::vector<SlotLease> resolve_history(std::uint32_t layer, std::uint64_t position, const std::vector<HeadSelection> & actual,
@@ -81,7 +82,7 @@ public:
     // 保存本次真实选择，作为以后该层预取的依据。
     void remember_selection(std::uint32_t layer, std::uint64_t position, const std::vector<HeadSelection> & actual);
     // 收取 SSD 完成回执并推进队列；wait 决定没有结果时是否等待。
-    void poll(bool wait = false, const ReadyBlock & ready = {});
+    void poll(bool wait = false, const ReadyBlock & ready = {}, std::size_t max_completions = 0);
     // Naive 的批次边界：本批预测读请求全部完成后，调用方才开始上传。
     void wait_reads();
     const KvBlock & block(const SlotLease & lease) const;
@@ -98,11 +99,16 @@ public:
     std::uint32_t slots_per_head() const { return slots_.slots_per_head(); }
     std::optional<std::uint32_t> active_layer() const { return layer_; }
     bool active_frame(std::uint32_t layer, std::uint64_t position) const { return layer_ == layer && position_ == position; }
+    std::uint64_t active_position() const { return position_; }
+    const std::vector<BlockIdentity> & prediction_plan() const { return prediction_plan_; }
+    std::optional<SlotLease> find(const BlockIdentity & id) const { return slots_.find(id); }
     int completion_handle() const { return reader_->completion_handle(); }
     bool pending_reads() const { return !requests_.empty() || !queued_.empty() || !predictions_.empty(); }
+    // 只统计尚未结束的预测读取；真正的正式缺失补读不延长 CPU->GPU Prefetch。
+    bool pending_predictions() const;
     bool pending_stores() const { return !write_queue_.empty(); }
 private:
-    struct Job { SlotLease lease; KvReadSegment segment; ReadDispatch dispatch; std::shared_ptr<trace::Batch> phase = {}; };
+    struct Job { SlotLease lease; KvReadSegment segment; ReadDispatch dispatch; std::shared_ptr<trace::Batch> phase = {}; bool predicted=false; };
     struct ReadRequest : Job { KvReadRequest read; };
     struct ReadStage { SlotLease lease; std::shared_ptr<BlockStage> stage; };
     struct Prediction { BlockIdentity identity; ReadDispatch read; ReadDispatch copy; std::shared_ptr<trace::Batch> phase = {}; };
@@ -124,6 +130,7 @@ private:
     std::map<std::uint64_t, ReadRequest> requests_;
     std::vector<Job> queued_;
     std::vector<Prediction> predictions_;
+    std::vector<BlockIdentity> prediction_plan_;
     std::shared_ptr<trace::Batch> read_phase_;
     std::unique_ptr<AsyncReader> reader_;
     FileKvStore * disk_ = nullptr;
@@ -140,21 +147,24 @@ private:
     const bool prefetch_ahead_;
     void check() const;
     void issue(const SlotLease & lease, std::uint32_t prefix, ReadDispatch dispatch,bool dispatch_now=true,
-               const std::shared_ptr<trace::Batch> & phase = {});
-    void issue_missing(const SlotLease & lease, ReadDispatch dispatch, const std::shared_ptr<BlockStage> & stage, bool dispatch_now);
-    SlotLease load(const BlockIdentity & identity, ReadDispatch dispatch,const std::shared_ptr<BlockStage> & stage = {});
+               const std::shared_ptr<trace::Batch> & phase = {},bool predicted=false);
+    void issue_missing(const SlotLease & lease, ReadDispatch dispatch, const std::shared_ptr<BlockStage> & stage, bool dispatch_now,
+                       const std::shared_ptr<trace::Batch> & phase = {},bool predicted=false);
+    SlotLease load(const BlockIdentity & identity, ReadDispatch dispatch,const std::shared_ptr<BlockStage> & stage = {},bool predicted=false,
+                   const std::shared_ptr<trace::Batch> & phase = {});
     void promote(const SlotLease & lease, ReadDispatch dispatch);
     std::optional<SlotLease> prefix(const BlockIdentity & identity) const;
     void read_complete(const SlotLease & lease,const char * proof);
     bool selected(std::uint64_t block) const;
-    void retire(const SlotLease & lease);
+    void retire(const SlotLease & lease,bool flush=true);
     void pump();
+    void pump_reads();
     void pump_predictions();
     void pump_store();
     bool complete_store(const ReadCompletion & completion);
     void event(const char * name, const SlotLease & lease);
     std::vector<SlotLease> resolve_impl(std::uint32_t layer, std::uint64_t position,
-                                       const std::vector<HeadSelection> & actual, bool historical,
+                                       const std::vector<HeadSelection> & actual, bool historical, bool keep_tail,
                                        const StagePlan & plan = {}, const ReadyBlock & ready = {}, const StageFactory & factory = {},
                                        const ReadyBatch & batch = {}, bool admit_before_stage = false, bool per_completion = false);
 };

@@ -96,7 +96,7 @@ void ffn_overlap() {
     std::vector<float> actual(64); ggml_backend_tensor_get(ffn,actual.data(),0,256);
     for (std::size_t i=0;i<64;++i) require(std::isfinite(actual[i]) && std::abs(actual[i]-expected[i])<3e-4f,"native completion changed attention math");
     const auto stats=cache.schedule_stats();
-    require(flow.upload && stats.device_event_completions==1 && stats.uploads_before_boundary>0 && stats.attention_fences==0,
+    require(flow.upload && stats.attention_receipts==1 && stats.attention_device_receipts==1 && stats.uploads_before_boundary>0 && stats.attention_backend_receipts==0,
             "completion failed to release the bank and start H2D before the query/process boundary");
     require(stats.copy_event_queries>0,"background H2D receipts were never queried");
     cache.quiesce(); session.finish();
@@ -121,7 +121,7 @@ void interrupted(bool receipt_error) {
     cache.quiesce(); session.finish();
     require(copies.pending.empty() && copies.completed==copies.submitted,"native cancellation left live writers");
 }
-void selection_projection_overlap() {
+void selection_before_projection() {
     class GatedRanker final : public solid::BlockRanker {
     public:
         explicit GatedRanker(std::shared_future<void> release):release(std::move(release)) {}
@@ -143,17 +143,16 @@ void selection_projection_overlap() {
     session.set_ranker(std::make_unique<GatedRanker>(release.get_future().share()));
     std::unique_ptr<ggml_backend,decltype(&ggml_backend_free)> backend(ggml_backend_cpu_init(),ggml_backend_free);
     solid::GgmlPrefetch cache(session,backend.get(),{},solid::ScheduleMode::overlap);
-    std::vector<float> query(64,.125f),key(64,.25f),value(64,.75f);
+    std::vector<float> query(64,.125f);
     auto frontier=std::async(std::launch::async,[&] { cache.select_early(0,4,query,false); });
     const auto returned=frontier.wait_for(std::chrono::seconds(2))==std::future_status::ready;
     release.set_value();
-    frontier.get();
-    require(returned,"KV projection frontier waited for selection completion");
     bool preserved=false;
-    try { (void) cache.decode(0,4,{},key,value,false); }
+    try { frontier.get(); }
     catch (const std::exception & error) { preserved=std::string(error.what()).find("injected asynchronous selection failure")!=std::string::npos; }
     cache.quiesce();
-    require(preserved,"asynchronous selection error was lost at the KV frontier");
+    require(!returned,"KV projection frontier returned before selection completion");
+    require(preserved,"asynchronous selection error was lost at the selection frontier");
 }
 #ifdef __linux__
 struct ReadGate {
@@ -250,7 +249,7 @@ int main(int argc,char ** argv) {
     try {
         const int repeats=argc==3 && std::string(argv[1])=="--repeat"?std::stoi(argv[2]):1;
         require((argc==1 || (argc==3 && std::string(argv[1])=="--repeat")) && repeats>0 && repeats<=1000,"native check repeat arguments");
-        for (int i=0;i<repeats;++i) { ffn_overlap(); interrupted(false); interrupted(true); selection_projection_overlap();
+        for (int i=0;i<repeats;++i) { ffn_overlap(); interrupted(false); interrupted(true); selection_before_projection();
 #ifdef __linux__
         query_handoff(); attention_receipt_keeps_prefetch();
 #endif

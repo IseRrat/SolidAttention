@@ -18,6 +18,7 @@
 #include <deque>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #ifdef __linux__
 #include <poll.h>
@@ -64,7 +65,7 @@ class GgmlTransport final : public DeviceTransport {
     };
 public:
     GgmlTransport(ggml_backend_t backend, KvGeometry geometry, std::uint32_t per_head, ScheduleMode mode,AttentionEvents * native,bool share_host_cache,bool coalesce_uploads) :
-        backend_(backend), geometry_(geometry), per_head_(per_head),native_(native) {
+        backend_(backend), geometry_(geometry), per_head_(per_head),native_(native),fixed_groups_(mode!=ScheduleMode::naive) {
         if (!backend) throw std::invalid_argument("invalid GGML prefetch transport");
         stats_.coalesce_uploads=coalesce_uploads;
         if (share_host_cache) {
@@ -222,6 +223,8 @@ public:
         return false;
 #endif
     }
+    bool coalesces_uploads() const override { return stats_.coalesce_uploads; }
+    bool fixed_upload_groups() const override { return fixed_groups_; }
     // 按目标位置整理本批已就绪块；源地址和目标地址都连续时合并 H2D。
     std::uint64_t upload_batch(const std::vector<DeviceUpload> & blocks) override {
         if (!batches_uploads() || blocks.empty()) throw std::logic_error("invalid CUDA KV upload batch");
@@ -382,12 +385,22 @@ public:
 #endif
         if (found->second.event && ticket > completed_through_ && !wait) {
             if (!native_) return false;
-            ++stats_.copy_event_queries;
-            if (!native_->copy_ready(found->second.event)) return false;
-            completed_through_=ticket;
+            // Every CUDA upload is recorded on the same ordered copy stream.
+            // Query its frontier once: if the newest event is pending, every
+            // older ticket is pending too; if it is ready, all are complete.
+            const auto latest=events_.rbegin();
+            if (latest->second.event) {
+                ++stats_.copy_event_queries;
+                if (!native_->copy_ready(latest->second.event)) return false;
+            }
+            completed_through_=latest->first;
         }
         if (found->second.event) {
-            if (ticket > completed_through_) { ggml_backend_event_synchronize(found->second.event); ++stats_.event_waits; }
+            if (ticket > completed_through_) {
+                ggml_backend_event_synchronize(found->second.event);
+                completed_through_=ticket;
+                ++stats_.event_waits;
+            }
         }
         if (found->second.event) ggml_backend_event_free(found->second.event);
         events_.erase(found);
@@ -460,7 +473,8 @@ public:
 #endif
     }
     // 把当前新 KV 从 GPU 下载到归档缓冲；reuse_attention 控制是否复用 attention 完成证明。
-    void start_archive(const std::vector<std::uint32_t> & slots,std::uint64_t position,ggml_tensor * source=nullptr,bool reuse_attention=false) {
+    void start_archive(const std::vector<std::uint32_t> & slots,std::uint64_t position,ggml_tensor * source=nullptr,bool reuse_attention=false,
+                       std::uint32_t layer=UINT32_MAX) {
         if (archive_pending_ || (!source && (slots.size()!=geometry_.heads || reuse_attention))) throw std::logic_error("invalid KV archive frontier");
         auto * archive_backend=source?backend_:copy_backend_;
         auto * device=ggml_backend_get_device(archive_backend);
@@ -477,7 +491,8 @@ public:
         archive_on_compute_=source!=nullptr;
         archive_shares_attention_=reuse_attention;
         try {
-
+            // 主机条只标记提交；实际 D2H 起止由 Nsight 按 CUDA 关联号投影到 GPU Memory 行。
+            trace::Scope submission("GPU->CPU Store submit",layer,position);
             auto * output=static_cast<unsigned char *>(ggml_backend_buffer_get_base(archive_buffer_.get()));
             if (source) {
                 // The packed projection is already ready and contiguous across heads.
@@ -545,7 +560,7 @@ public:
     bool shared_memory() const override { return shared_; }
     bool aliases_host_slots() const override { return shared_; }
     bool binds_host_slots() const override { return shared_ || staging_!=nullptr; }
-    bool defer_prefetch_slots() const override { return shared_ || can_archive_on_attention_stream(); }
+    bool defer_prefetch_slots() const override { return shared_ || fixed_groups_; }
     std::shared_ptr<void> host_storage_owner() const override { return shared_?buffer_:staging_; }
     Half * host_slot_storage(std::uint32_t slot) const override {
         if (shared_) return shared_slot(slot);
@@ -624,11 +639,96 @@ private:
     std::uint64_t compute_dependency_ticket_ = 0;
     ScheduleStats stats_;
     AttentionEvents * native_;
+    bool fixed_groups_;
 };
 }
 namespace {
 enum Task : std::uint32_t { q_ready, q_d2h, select_task, kv_projection, kv_d2h, miss_read, history_h2d,
                            append, current_h2d, attention, store_task, next_prefetch, task_count };
+std::vector<TaskSpec> layer_task_specs(ScheduleMode mode,bool archive,bool single_layer,bool shared_archive,bool projected_archive) {
+    const bool serial=mode==ScheduleMode::naive;
+    std::vector<TaskSpec> specs={
+        {"q_gpu_ready",TaskResource::gpu,{},1},
+        {"q_d2h_ready",TaskResource::d2h,{q_ready},1},
+        {serial?"selection_ready":"selection",TaskResource::host,
+            serial?std::vector<std::uint32_t>{append,q_d2h}:std::vector<std::uint32_t>{q_d2h},1},
+        {"kv_projection_to_host",TaskResource::gpu,serial?std::vector<std::uint32_t>{}:std::vector<std::uint32_t>{select_task},1},
+        {"kv_d2h_ready",TaskResource::d2h,{kv_projection},1},
+        {"miss_read_and_reconcile",TaskResource::ssd,{select_task},1},
+        {"history_h2d",TaskResource::h2d,serial?std::vector<std::uint32_t>{miss_read}:std::vector<std::uint32_t>{select_task},1},
+        {serial?"append_and_selection":"append_current_kv",TaskResource::host,
+            serial?std::vector<std::uint32_t>{kv_d2h}:std::vector<std::uint32_t>{kv_d2h,select_task},1},
+        {"current_h2d",TaskResource::h2d,{append},1},
+        {"attention_until_boundary",TaskResource::gpu,serial?std::vector<std::uint32_t>{current_h2d,history_h2d}:std::vector<std::uint32_t>{current_h2d},1},
+        {"buffered_ssd_store",TaskResource::ssd,{attention,append},1},
+        {"next_layer_prefetch",TaskResource::ssd,
+            serial?std::vector<std::uint32_t>{attention}:std::vector<std::uint32_t>{},1},
+    };
+    if (archive) {
+        if (!projected_archive) specs[kv_d2h].predecessors={current_h2d};
+        specs[append].predecessors={kv_d2h};
+        specs[current_h2d].predecessors={kv_projection,miss_read};
+        if (!serial) specs[current_h2d].predecessors.push_back(history_h2d);
+        if (shared_archive) {
+            if (!serial) {
+                specs[current_h2d].predecessors.pop_back();
+                specs[attention].predecessors.push_back(history_h2d);
+            }
+        }
+        if (single_layer) specs[next_prefetch].predecessors.push_back(append);
+    }
+    return specs;
+}
+struct FrameTasks {
+    std::uint64_t id=0;
+    std::uint32_t layer=0;
+    std::uint64_t position=0;
+    std::array<std::uint32_t,task_count> tasks{};
+    std::uint32_t block_reads_ready=UINT32_MAX,block_h2d_ready=UINT32_MAX;
+};
+// 局部图保留本层完成状态；连续图只保存未完成任务，按 Algorithm 1 选择就绪任务。
+class LayerDag {
+public:
+    LayerDag(std::vector<TaskSpec> specs,TaskDag * continuous,const std::array<std::uint32_t,task_count> & tasks,
+             ScheduleTrace & trace,std::uint64_t frame,std::uint32_t layer,std::uint64_t position,ScheduleMode mode) :
+        local_(std::move(specs),&trace,frame,layer,position,mode),continuous_(continuous),tasks_(tasks) {}
+    void start(std::uint32_t id,std::uint64_t now,const std::string & proof={}) {
+        local_.start(id,now,proof); if (continuous_) continuous_->start(tasks_[id],now,proof);
+    }
+    void complete(std::uint32_t id,std::uint64_t now,const std::string & proof={},std::optional<std::uint64_t> device_ns={}) {
+        local_.complete(id,now,proof,device_ns); if (continuous_) continuous_->complete(tasks_[id],now,proof,device_ns);
+    }
+    void fence(const std::vector<std::uint32_t> & covered,std::uint64_t now,const std::string & proof) {
+        local_.fence(covered,now,proof);
+        if (continuous_) {
+            std::vector<std::uint32_t> mapped; mapped.reserve(covered.size());
+            for (const auto id:covered) mapped.push_back(tasks_[id]);
+            continuous_->fence(mapped,now,proof);
+        }
+    }
+    std::vector<std::uint32_t> ready(const std::vector<std::uint32_t> & candidates={}) const {
+        if (!continuous_ || candidates.empty()) return local_.ready(candidates);
+        std::vector<std::uint32_t> mapped;
+        mapped.reserve(candidates.size());
+        for (const auto id:candidates) mapped.push_back(tasks_[id]);
+        const auto ordered=continuous_->ready(mapped);
+        std::vector<std::uint32_t> result;
+        result.reserve(ordered.size());
+        for (const auto id:ordered) {
+            const auto found=std::lower_bound(tasks_.begin(),tasks_.end(),id);
+            if (found!=tasks_.end() && *found==id) result.push_back(static_cast<std::uint32_t>(found-tasks_.begin()));
+        }
+        return result;
+    }
+    TaskSnapshot snapshot(std::uint32_t id) const { return local_.snapshot(id); }
+    void abort(std::uint64_t now) { local_.abort(now); if (continuous_) continuous_->abort(now); }
+    bool finished() const { return local_.finished(); }
+    std::size_t size() const { return local_.size(); }
+private:
+    TaskDag local_;
+    TaskDag * continuous_;
+    std::array<std::uint32_t,task_count> tasks_;
+};
 // 一次“层、token”的调度状态，保存依赖、选块、归档与 attention 的完成证明。
 struct LayerWork {
     std::uint32_t layer;
@@ -636,52 +736,23 @@ struct LayerWork {
     std::vector<float> query;
     std::vector<HeadSelection> selection;
     std::vector<SlotLease> history;
-    TaskDag dag;
-    // Nsight 记录统一 KV 入口到 attention 完成的区间，代码自身不读取时钟。
-    trace::Range attention_span;
+    LayerDag dag;
+    FrameTasks frame;
+    // 主机观察的 KV 装入、等待与 attention 完成确认；GPU 执行看设备时间线。
+    trace::Range kv_pipeline_span;
     std::shared_ptr<BlockStage> blocks;
     std::shared_ptr<const StoreReceipt> store;
+    bool counted = false;
     bool consumed = false;
     bool direct = false;
     bool deferred_archive;
     bool archive_at_attention;
     bool archive_from_projection;
-    LayerWork(std::uint32_t layer, std::uint64_t position, ScheduleMode mode, ScheduleTrace & trace,
-                std::uint64_t id, bool archive, bool single_layer,
-                bool shared_archive,bool projected_archive) :
-        layer(layer), position(position), dag([&] {
-            const bool serial = mode == ScheduleMode::naive;
-            std::vector<TaskSpec> specs = {
-                {"q_gpu_ready", TaskResource::gpu, {}, 1},
-                {"q_d2h_ready", TaskResource::d2h, {q_ready}, 1},
-                {serial ? "selection_ready" : "selection", TaskResource::host, serial ? std::vector<std::uint32_t>{append,q_d2h} : std::vector<std::uint32_t>{q_d2h}, 1},
-                {"kv_projection_to_host", TaskResource::gpu, serial ? std::vector<std::uint32_t>{} : std::vector<std::uint32_t>{q_ready}, 1},
-                {"kv_d2h_ready", TaskResource::d2h, {kv_projection}, 1},
-                {"miss_read_and_reconcile", TaskResource::ssd, {select_task}, 1},
-                {"history_h2d", TaskResource::h2d, serial ? std::vector<std::uint32_t>{miss_read} : std::vector<std::uint32_t>{select_task}, 1},
-                {serial ? "append_and_selection" : "append_current_kv", TaskResource::host,
-                    serial ? std::vector<std::uint32_t>{kv_d2h} : std::vector<std::uint32_t>{kv_d2h,miss_read,history_h2d}, 1},
-                {"current_h2d", TaskResource::h2d, serial ? std::vector<std::uint32_t>{append,history_h2d} : std::vector<std::uint32_t>{append}, 1},
-                {"attention_until_boundary", TaskResource::gpu, {current_h2d}, 1},
-                {"buffered_ssd_store", TaskResource::ssd, {append}, 1},
-                {"next_layer_prefetch", TaskResource::ssd, serial ? std::vector<std::uint32_t>{attention} : std::vector<std::uint32_t>{current_h2d}, 1},
-            };
-            if (archive) {
-                if (!projected_archive) specs[kv_d2h].predecessors={current_h2d};
-                specs[append].predecessors={kv_d2h};
-                specs[current_h2d].predecessors={kv_projection,miss_read,history_h2d};
-                if (shared_archive) {
-                    specs[current_h2d].predecessors.pop_back();
-                    specs[attention].predecessors.push_back(history_h2d);
-                    specs[next_prefetch].predecessors={miss_read};
-                    // Figure 11(c): noncritical writeback shares the completed
-                    // attention frontier. Include it in critical/LST analysis.
-                    specs[store_task].predecessors.push_back(attention);
-                }
-                if (single_layer) specs[next_prefetch].predecessors.push_back(append);
-            }
-            return specs;
-        }(), &trace, id, layer, position, mode), deferred_archive(archive), archive_at_attention(shared_archive),archive_from_projection(projected_archive) {}
+    LayerWork(std::uint32_t layer,std::uint64_t position,ScheduleMode mode,ScheduleTrace & trace,const FrameTasks & frame,
+              TaskDag * continuous,bool archive,bool single_layer,bool shared_archive,bool projected_archive) :
+        layer(layer),position(position),dag(layer_task_specs(mode,archive,single_layer,shared_archive,projected_archive),
+            continuous,frame.tasks,trace,frame.id,layer,position,mode),frame(frame),
+        deferred_archive(archive),archive_at_attention(shared_archive),archive_from_projection(projected_archive) {}
 };
 }
 struct GgmlPrefetch::Impl {
@@ -692,6 +763,7 @@ struct GgmlPrefetch::Impl {
     TaskWorker worker;
     mutable std::mutex mutex;
     ScheduleTrace trace;
+    ScheduleTrace continuous_trace;
     ScheduleTrace block_trace;
     std::unique_ptr<AttentionEvents> events;
     GgmlTransport transport;
@@ -699,35 +771,77 @@ struct GgmlPrefetch::Impl {
     ScheduleStats totals;
     std::shared_ptr<LayerWork> work;
     std::deque<std::shared_ptr<LayerWork>> storing;
+    std::unique_ptr<TaskDag> schedule_;
+    struct PendingPrediction {
+        std::uint32_t layer=0;
+        std::uint64_t position=0;
+        FrameTasks frame;
+        std::shared_ptr<LayerWork> work;
+        bool reads_complete = false;
+    };
+    std::optional<PendingPrediction> prediction;
     std::uint64_t sequence = 0;
     bool quiesced = true;
     std::atomic<std::uint64_t> released_epoch{0};
     Impl(AttentionSession & s, ggml_backend_t backend, const std::filesystem::path & residency, ScheduleMode mode,
         const std::filesystem::path & schedule,int cpu,std::unique_ptr<AttentionEvents> supplied,bool share_host_cache,bool coalesce_uploads,bool per_completion) :
-        session(s), backend(backend), mode(mode), per_completion_uploads(per_completion), worker(cpu,"sa.coordinator"), trace(schedule), block_trace(schedule.empty()?std::filesystem::path{}:
+        session(s), backend(backend), mode(mode), per_completion_uploads(per_completion), worker(cpu,"sa.coordinator"), trace(schedule),
+        continuous_trace(schedule.empty()?std::filesystem::path{}:schedule.parent_path()/(schedule.stem().string()+".continuous"+schedule.extension().string())),
+        block_trace(schedule.empty()?std::filesystem::path{}:
             schedule.parent_path()/(schedule.stem().string()+".blocks"+schedule.extension().string())),
         events(attention_events(s,backend,mode,std::move(supplied))),
         transport(backend, s.geometry(), s.prefetcher().slots_per_head(), mode,events.get(),share_host_cache,coalesce_uploads),
         device(s.prefetcher(), s.geometry(), s.query_heads(), transport, residency) {
         if (per_completion && (coalesce_uploads || mode==ScheduleMode::naive)) throw std::invalid_argument("invalid per-completion upload schedule");
+        schedule_=std::make_unique<TaskDag>(std::vector<TaskSpec>{{"decoder_start",TaskResource::gpu,{},1}},
+            &continuous_trace,0,0,0,mode,true);
+        schedule_->start(0,trace.now(),"initial_frame"); schedule_->complete(0,trace.now(),"initial_frame");
         totals.per_completion_uploads=per_completion;
         totals.coordinator_cpu=cpu; totals.completion_backend=events?events->name():"graph_boundaries";
     }
     std::shared_ptr<LayerWork> new_work(std::uint32_t layer, std::uint64_t position,bool direct=false,
-                                        bool deferred_archive=true) {
+                                        bool deferred_archive=true,std::optional<std::uint64_t> query_ready={}) {
         if (work && work->dag.snapshot(attention).state != TaskState::complete) throw std::logic_error("new layer started before previous attention completion");
         if (sequence == UINT64_MAX) throw std::overflow_error("schedule frame identity exhausted");
         const bool archive=direct && deferred_archive && mode!=ScheduleMode::naive;
-        work = std::make_shared<LayerWork>(layer, position, mode, trace, ++sequence, archive,
-            session.geometry().layers==1, archive && mode==ScheduleMode::sync_reuse && transport.can_archive_on_attention_stream(),
-            archive && transport.can_archive_on_attention_stream());
-        const auto time=trace.now();
+        const bool shared_archive=archive && mode==ScheduleMode::sync_reuse && transport.can_archive_on_attention_stream();
+        auto local=layer_task_specs(mode,archive,session.geometry().layers==1,shared_archive,archive);
+        // naive 无连续 DAG：串行调度只看局部图，不构建跨层 CP/LST，也不参与就绪排序。
+        const bool continuous=mode!=ScheduleMode::naive;
+        const auto base=continuous?schedule_->next_id():0;
+        FrameTasks frame; frame.id=++sequence; frame.layer=layer; frame.position=position;
+        for (std::uint32_t i=0;i<task_count;++i) frame.tasks[i]=base+i;
+        frame.block_reads_ready=base+task_count; frame.block_h2d_ready=base+task_count+1;
+        if (continuous) {
+            for (auto & spec:local) for (auto & before:spec.predecessors) before=frame.tasks[before];
+            // 已完成的上一层及上一 token 节点已删除，不再加入新任务的前驱。
+            // 块级 READ/H2D 前沿进入连续 CP/LST；局部图仍保留原有微任务边。
+            local[attention].predecessors.push_back(frame.block_h2d_ready);
+            // 正式选择对账后已确定本帧必须保留的 host blocks，其余槽位可以
+            // 立即回收给下一层预测读；无需等待本帧 H2D 或 attention 完成。
+            local[next_prefetch].predecessors.push_back(frame.block_reads_ready);
+            std::vector<std::uint32_t> read_predecessors{frame.tasks[select_task]};
+            if (prediction && prediction->layer==layer && prediction->position==position &&
+                schedule_->has_task(prediction->frame.tasks[next_prefetch]))
+                read_predecessors.push_back(prediction->frame.tasks[next_prefetch]);
+            local.push_back({"block_reads_ready",TaskResource::ssd,std::move(read_predecessors),1});
+            local.push_back({"block_h2d_ready",TaskResource::h2d,{frame.block_reads_ready},1});
+            schedule_->append_many(std::move(local),frame.id,layer,position);
+        }
+        auto created = std::make_shared<LayerWork>(layer, position, mode, trace, frame,
+            continuous?schedule_.get():nullptr, archive,
+            session.geometry().layers==1,shared_archive,archive);
+        work = std::move(created);
+        // 异步选块可先于建图提交；Q 前沿沿用实际观察时间，不能后移到构图结束。
+        const auto time=query_ready?*query_ready:trace.now();
         work->dag.fence({q_ready,q_d2h},time,direct?"query_device_input_ready":"query_download_complete");
         return work;
     }
     void finish_frame(const std::shared_ptr<LayerWork> & finished) {
         const auto & work = finished;
+        if (work->counted) return;
         if (!work->dag.finished()) throw std::logic_error("layer completed with unfinished microtasks");
+        work->counted = true;
         ++totals.frames; totals.tasks += work->dag.size();
         if (work->blocks) { ++totals.block_frames; totals.block_tasks+=work->blocks->task_count(); }
     }
@@ -747,18 +861,36 @@ struct GgmlPrefetch::Impl {
         else frame->dag.complete(store_task, trace.now(), "buffered_or_synchronous_store");
     }
     void next_layer(const std::shared_ptr<LayerWork> & current) {
+        if (current->dag.snapshot(next_prefetch).state!=TaskState::pending) return;
         const auto next = current->layer + 1 < session.geometry().layers ? current->layer + 1 : 0;
         const auto position = next ? current->position : current->position + 1;
         current->dag.start(next_prefetch, trace.now());
         if (position<session.geometry().capacity_tokens) {
-            begin_prediction(next, position);
-            current->dag.complete(next_prefetch, trace.now(),transport.aliases_host_slots()?"shared_prefetch_planned":"");
+            std::vector<BlockIdentity> retained;
+            retained.reserve(current->history.size());
+            for (const auto & lease:current->history) retained.push_back(lease.identity);
+            begin_prediction(next, position,retained);
+            prediction=PendingPrediction{next,position,current->frame,current,false};
         } else current->dag.complete(next_prefetch,trace.now(),"context_capacity_reached");
     }
+    void complete_prediction_reads() {
+        if (!prediction || prediction->reads_complete || session.prefetcher().pending_reads()) return;
+        prediction->reads_complete=true;
+        prediction->work->dag.complete(next_prefetch,trace.now(),"prediction_reads_complete");
+        if (prediction->work->dag.finished()) finish_frame(prediction->work);
+    }
+    void finish_prediction(std::uint32_t layer,std::uint64_t position,const char * proof="prediction_reads_reconciled") {
+        if (!prediction || prediction->layer!=layer || prediction->position!=position) return;
+        auto pending=std::move(*prediction); prediction.reset();
+        if (!pending.reads_complete) {
+            pending.work->dag.complete(next_prefetch,trace.now(),proof);
+            if (pending.work->dag.finished()) finish_frame(pending.work);
+        }
+    }
     // 启动下一层推测性 SSD 读取，读好的块随后按可用槽位推进上传。
-    void begin_prediction(std::uint32_t layer, std::uint64_t position) {
+    void begin_prediction(std::uint32_t layer, std::uint64_t position,const std::vector<BlockIdentity> & retained={}) {
         if (mode==ScheduleMode::naive && session.prefetcher().active_frame(layer,position)) return;
-        session.begin_prefetch(layer, position);
+        session.begin_prefetch(layer, position,retained);
         observe_stores();
         if (mode==ScheduleMode::naive) {
             quiesced=false;
@@ -781,68 +913,97 @@ struct GgmlPrefetch::Impl {
         session.archive_device_kv(frame->layer,frame->position,kv);
         frame->dag.complete(append,trace.now());
     }
-    void finish_attention_release(const std::shared_ptr<LayerWork> & finished,const std::function<void()> & before_upload) {
+    void finish_attention_release(const std::shared_ptr<LayerWork> & finished,const std::function<void()> & before_upload,
+                                  bool drain_followup=true) {
         trace::Scope phase("CPU Schedule Next Prefetch",finished->layer,finished->position);
         if (mode==ScheduleMode::naive) {
-            // 图 11(b)：本层 attention 已完成，才启动下一层预取。
-            next_layer(finished);
+            complete_prediction_reads();
             if (finished->dag.finished()) finish_frame(finished);
             return;
         }
-        if (per_completion_uploads) {
-            device.prefetch_ready(before_upload,true);
-            session.prefetcher().poll(false,[&](const SlotLease & lease) {
-                device.stage_ready_completion(lease,{},before_upload);
-            });
-            device.reap_transfers();
-            observe_stores();
-        } else {
-            session.prefetcher().poll();
-            observe_stores();
-            device.prefetch_ready(before_upload);
+        if (drain_followup) {
+            const bool has_prediction = finished->layer + 1 < session.geometry().layers ||
+                finished->position + 1 < session.geometry().capacity_tokens;
+            if (!has_prediction) {
+                session.prefetcher().poll();
+                device.reap_transfers();
+                observe_stores();
+            } else if (per_completion_uploads) {
+                device.prefetch_ready(before_upload,true);
+                session.prefetcher().poll(false,[&](const SlotLease & lease) {
+                    device.stage_ready_completion(lease,{},before_upload);
+                },1);
+                device.reap_transfers();
+                observe_stores();
+            } else {
+                session.prefetcher().poll(false,{},1);
+                observe_stores();
+                device.prefetch_ready(before_upload);
+            }
         }
-        if (finished->archive_at_attention) {
-            start_store(finished);
-            if (finished->dag.finished()) finish_frame(finished);
-        }
+        complete_prediction_reads();
+        if (finished->dag.finished()) finish_frame(finished);
     }
     void release_attention(const char * proof,const std::function<void()> & before_upload={},
-                           bool defer_followup=false) {
+                           bool defer_followup=false,bool drain_followup=true) {
         if (!device.attention_pending()) return;
         if (work->archive_at_attention) {
-            // The pre-attention compute wait already joined every copy ticket.
-            // Retire their host records only after the attention reader releases
-            // the device slots; this receipt adds no second upload wait.
+            // The compute stream already waited on these upload events. Its
+            // completion proof therefore acknowledges their tickets before the
+            // attention leases are released, without another host-side wait.
             transport.acknowledge_compute_dependency();
-            device.reap_transfers();
         }
-        if (device.attention_complete(device.attention_epoch())) {
+        if (device.attention_complete(device.attention_epoch(),work->archive_at_attention)) {
             const auto completed=trace.now();
+            ++totals.attention_receipts;
+            const std::string_view source(proof);
+            if (source=="attention_device_event" || source=="attention_device_event_untimed") ++totals.attention_device_receipts;
+            else if (source=="query_dependency_reuse") ++totals.attention_query_receipts;
+            else if (source=="process_synchronize_reuse") ++totals.attention_process_receipts;
+            else if (source=="attention_dependency_reuse") ++totals.attention_boundary_receipts;
+            else if (source=="attention_backend_complete") ++totals.attention_backend_receipts;
+            else if (source=="explicit_fallback") ++totals.attention_explicit_receipts;
             work->dag.complete(attention, completed, proof);
-            work->attention_span.finish();
-            if (work->archive_at_attention) {
-                finish_archive(work);
-                if (work->dag.snapshot(next_prefetch).state==TaskState::pending) next_layer(work);
-            }
-            if (work->dag.finished()) finish_frame(work);
-            // The attention reader and current-row archive have retired.
-            // Let inference enqueue probability updates/FFN while this worker
-            // submits next-layer copies and stores. The next Q frontier still
-            // joins the worker before reusing its graph/session state.
+            work->kv_pipeline_span.finish();
+            // Publish the attention receipt before any non-critical archive or
+            // SSD write wait. The next Q frontier still joins this worker.
             released_epoch.store(device.attention_epoch(), std::memory_order_release);
             worker.notify_progress();
+            const auto dispatch_frontier=[&] {
+                for (const auto id:work->dag.ready({store_task,next_prefetch})) {
+                    if (id==store_task) start_store(work);
+                    else if (id==next_prefetch) next_layer(work);
+                }
+            };
+            // Figure 11(c): Store and next-layer prefetch share the attention
+            // frontier. Store also waits for the current KV append, so the
+            // critical speculative READ is dispatched before archive cleanup.
+            dispatch_frontier();
+            if ((work->archive_at_attention || work->archive_from_projection) &&
+                work->dag.snapshot(kv_d2h).state!=TaskState::complete) finish_archive(work);
+            dispatch_frontier();
+            if (work->archive_at_attention) device.reap_transfers();
             if (defer_followup) {
                 ++totals.worker_jobs;
                 worker.submit([this,finished=work,before_upload] {
                     std::lock_guard<std::mutex> lock(mutex);
                     finish_attention_release(finished,before_upload);
                 });
-            } else finish_attention_release(work,before_upload);
+            } else finish_attention_release(work,before_upload,drain_followup);
         }
     }
     // 协调线程等待计算完成通知，同时收取 I/O 回执、推进可执行的上传。
     void progress_after_attention(const std::shared_ptr<LayerWork> & current,std::uint64_t epoch) {
         if (!events) return;
+        if (current->archive_at_attention) {
+            // SR already made the compute stream wait on the final upload
+            // event. Only OL needs a host-side history-ready receipt here.
+            device.reap_transfers();
+            if (mode!=ScheduleMode::sync_reuse) {
+                trace::Scope phase("CPU Wait KV Upload",current->layer,current->position);
+                device.wait_history_ready();
+            }
+        }
         bool released=false;
         auto & host=session.prefetcher();
         const auto before_upload=[this,epoch] {
@@ -852,28 +1013,32 @@ struct GgmlPrefetch::Impl {
             // Clear notifications before inspecting queues/state. A producer
             // arriving after these checks leaves a counter for the next wait.
             events->acknowledge();
-            if (current->archive_at_attention && !released) device.reap_transfers();
             if (!released) if (const auto receipt=events->poll(current->layer,epoch)) {
                 const char * proof;
                 if (receipt->proof==AttentionProof::device_signal) {
-                    ++totals.device_event_completions;
                     proof="attention_device_event_untimed";
+                } else if (mode==ScheduleMode::sync_reuse) {
+                    if (receipt->proof==AttentionProof::query_boundary) proof="query_dependency_reuse";
+                    else if (receipt->proof==AttentionProof::process_boundary) proof="process_synchronize_reuse";
+                    else proof="attention_dependency_reuse";
                 } else {
-                    ++totals.device_boundary_fallbacks;
-                    if (receipt->proof==AttentionProof::query_boundary) { ++totals.query_reused_fences; proof="query_dependency_reuse"; }
-                    else if (receipt->proof==AttentionProof::process_boundary) { ++totals.process_reused_fences; proof="process_synchronize_reuse"; }
-                    else { ++totals.attention_receipt_reuses; proof="attention_dependency_reuse"; }
+                    transport.synchronize_compute();
+                    events->retire_after_sync();
+                    proof="explicit_fallback";
                 }
-                release_attention(proof,before_upload);
-                device.reap_transfers();
+                release_attention(proof,before_upload,false,false);
                 released=true;
             }
             // Completion and the formal Q handoff are critical frontiers;
             // service them before draining the speculative I/O backlog.
             if (released && events->handoff_seen(epoch)) return;
-            const Prefetcher::ReadyBlock upload_ready=per_completion_uploads && released ?
+        const bool has_prediction = current->layer + 1 < session.geometry().layers ||
+            current->position + 1 < session.geometry().capacity_tokens;
+        const Prefetcher::ReadyBlock upload_ready=per_completion_uploads && released && has_prediction ?
                 Prefetcher::ReadyBlock{[&](const SlotLease & lease) { device.stage_ready_completion(lease,{},before_upload); }} : Prefetcher::ReadyBlock{};
-            host.poll(false,upload_ready);
+            {
+                host.poll(false,upload_ready,1);
+            }
             if (per_completion_uploads && released) device.reap_transfers();
             observe_stores();
             if (released) {
@@ -881,10 +1046,10 @@ struct GgmlPrefetch::Impl {
                 // reaches the CPU. Remaining predicted SSD jobs stay queued.
                 if (events->handoff_seen(epoch)) return;
                 if ((host.pending_reads() || host.pending_stores()) && host.completion_handle()<0) {
-                    host.poll(true,upload_ready);
+                    host.poll(true,upload_ready,1);
                     observe_stores();
                 }
-                if (!per_completion_uploads) device.prefetch_ready(before_upload);
+                if (has_prediction && !per_completion_uploads) device.prefetch_ready(before_upload);
                 if (!host.pending_reads() && !host.pending_stores()) {
                     device.reap_transfers();
                     return;
@@ -954,38 +1119,44 @@ void GgmlPrefetch::select_impl(std::uint32_t layer, std::uint64_t position, cons
         if (!memory || device->memory!=*memory) throw std::invalid_argument("device selection backend mismatch");
     }
     if (impl_->events) {
-        if (covers) impl_->events->boundary(AttentionProof::query_boundary);
-        else impl_->events->stop();
+        if (covers && reuses_sync()) impl_->events->boundary(AttentionProof::query_boundary);
+        else if (covers) impl_->events->handoff();
+        else if (!covers) impl_->events->stop();
     }
     impl_->worker.join();
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::unique_lock<std::mutex> lock(impl_->mutex);
     impl_->quiesced = false;
     if (impl_->device.attention_pending()) {
-        if (reuses_sync() && covers) { ++impl_->totals.query_reused_fences; impl_->release_attention("query_dependency_reuse"); }
+        if (reuses_sync() && covers) impl_->release_attention("query_dependency_reuse");
         else {
             impl_->transport.synchronize_compute();
             if (impl_->events) impl_->events->retire_after_sync();
-            ++impl_->totals.fallback_fences; impl_->release_attention("explicit_fallback");
+            impl_->release_attention("explicit_fallback");
         }
     }
-    impl_->begin_prediction(layer, position);
-    const auto work = impl_->new_work(layer, position,device!=nullptr,deferred_archive);
-    work->query = query;
-    work->direct = device != nullptr;
-    // Queue score/top-k while the graph is at its Q frontier. Waking an I/O
-    // worker before submission can miss the entire KV-projection window.
+    // Q 完成后立即提交 CUDA 选块；连续 DAG 更新和预测规划不能让 GPU 空闲。
+    const auto query_ready=impl_->trace.now();
     const bool submitted = asynchronous && device && device->memory == DeviceMemory::cuda;
+    std::optional<std::uint64_t> select_started;
     if (submitted) {
-        work->dag.start(select_task, impl_->trace.now());
+        select_started = query_ready;
         impl_->session.submit_before_kv_device(layer, position, *device);
     }
+    if (!impl_->prediction || impl_->prediction->layer!=layer || impl_->prediction->position!=position) {
+        impl_->begin_prediction(layer, position);
+    }
+    auto work = impl_->new_work(layer, position,device!=nullptr,deferred_archive,query_ready);
+    work->query = query;
+    work->direct = device != nullptr;
+    if (submitted) work->dag.start(select_task, *select_started);
     if (!asynchronous) {
         work->dag.start(select_task,impl_->trace.now());
         work->selection=device?impl_->session.select_before_kv_device(layer,position,*device):
             impl_->session.select_before_kv(layer,position,query);
+        ++impl_->totals.selection_receipts;
         work->dag.complete(select_task,impl_->trace.now());
+        work->dag.start(kv_projection, impl_->trace.now());
     }
-    work->dag.start(kv_projection, impl_->trace.now());
     const auto device_query=device && asynchronous?std::optional<DeviceQuery>{*device}:std::nullopt;
     ++impl_->totals.worker_jobs;
     impl_->worker.submit([this, work, device_query, asynchronous, submitted] {
@@ -997,12 +1168,15 @@ void GgmlPrefetch::select_impl(std::uint32_t layer, std::uint64_t position, cons
             work->selection = submitted ? impl_->session.finish_before_kv_device() : device_query ?
                 impl_->session.select_before_kv_device(work->layer,work->position,*device_query) :
                 impl_->session.select_before_kv(work->layer,work->position,work->query);
+            ++impl_->totals.selection_receipts;
             work->dag.complete(select_task, impl_->trace.now());
+            impl_->worker.notify_progress();
         }
         work->dag.start(miss_read, impl_->trace.now());
-        const bool admit_before_stage = work->archive_at_attention && !impl_->transport.aliases_host_slots();
-        if (!admit_before_stage) impl_->device.wait_transfers();
+        const bool admit_before_stage = work->deferred_archive && !impl_->transport.aliases_host_slots();
         auto & host = impl_->session.prefetcher();
+        // 下一层预测会切换活动帧；当前选择历史必须在切换前落盘。
+        if (work->deferred_archive) host.remember_selection(work->layer,work->position,work->selection);
         bool copying=false;
         auto leases = host.resolve_history(work->layer, work->position, work->selection,
             [&](const std::vector<BlockIdentity> & plan) { impl_->device.begin_stage(plan,
@@ -1020,8 +1194,24 @@ void GgmlPrefetch::select_impl(std::uint32_t layer, std::uint64_t position, cons
         if (work->deferred_archive) work->history = std::move(leases);
         else for (const auto & lease : leases) host.unpin(lease);
         work->dag.complete(miss_read, impl_->trace.now());
+        impl_->finish_prediction(work->layer,work->position);
+        impl_->schedule_->fence({work->frame.block_reads_ready},
+            impl_->trace.now(),"block_reads_reconciled");
+        // 当前正式工作集已 pin，剩余 host slots 可以立即让给下一层预测读。
+        // 这里只提前 SSD->CPU Prefetch；H2D 与 Store 仍等待各自完成前沿。
+        if (work->deferred_archive && impl_->mode!=ScheduleMode::naive &&
+            impl_->session.geometry().layers>1 && impl_->transport.defer_prefetch_slots())
+            impl_->next_layer(work);
         if (!copying) work->dag.start(history_h2d, impl_->trace.now());
     });
+    if (asynchronous) {
+        lock.unlock();
+        impl_->worker.wait_until([&] {
+            return work->dag.snapshot(select_task).state == TaskState::complete;
+        });
+        const auto selected = work->dag.snapshot(select_task);
+        work->dag.start(kv_projection, selected.end_ns, "selection_complete");
+    }
 }
 std::vector<Half> GgmlPrefetch::decode(std::uint32_t layer, std::uint64_t position, const std::vector<float> & query,
                                       const std::vector<float> & keys, const std::vector<float> & values, bool packed) {
@@ -1039,7 +1229,7 @@ std::vector<Half> GgmlPrefetch::decode_device(std::uint32_t layer,std::uint64_t 
 std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t position, const std::vector<float> & query,
                                           const std::vector<float> & keys, const std::vector<float> & values, bool packed,
                                           const std::vector<Half> * half, const DeviceKeys * device, const DeviceQuery * serial_query,ggml_tensor * source) {
-    trace::Range attention_span("Attention module",layer,position);
+    trace::Range kv_pipeline_span("KV load + attention completion",layer,position);
     const auto current = impl_->work;
     const bool deferred = device && !half;
     if ((half && !device) || (device && (early_enabled() == (serial_query!=nullptr)))) {
@@ -1057,10 +1247,10 @@ std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t p
         // Archive state belongs to this thread until the KV worker joins;
         // historical uploads use the separate copy backend and slot state.
         current->dag.start(kv_d2h,impl_->trace.now());
-        impl_->transport.start_archive({},position,source,current->archive_at_attention);
+        impl_->transport.start_archive({},position,source,current->archive_at_attention,layer);
     }
     {
-        trace::Scope wait("CPU Wait KV", layer, position);
+        trace::Scope wait("CPU Wait History KV", layer, position);
         impl_->worker.join();
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -1076,12 +1266,12 @@ std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t p
             impl_->session.append_after_selection_half(layer,position,*half,*device);
         } else work->selection = impl_->session.select_decode(layer, position, query, keys, values, packed);
         work->dag.complete(append, impl_->trace.now());
+        ++impl_->totals.selection_receipts;
         work->dag.fence({select_task}, impl_->trace.now(), "serial_selection_complete");
-        impl_->start_store(work);
         work->dag.start(miss_read, impl_->trace.now());
     } else {
         if (!work->archive_at_attention) {
-            if (reuses_sync()) impl_->device.wait_transfers_coalesced(); else impl_->device.wait_transfers();
+            if (reuses_sync()) impl_->device.wait_history_ready(); else impl_->device.wait_transfers();
             work->dag.complete(history_h2d, impl_->trace.now(), "historical_copy_complete");
         }
         if (deferred) impl_->session.stage_device_keys(layer,position,*device,
@@ -1093,24 +1283,29 @@ std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t p
             work->dag.complete(append, impl_->trace.now());
         }
     }
-    work->attention_span=std::move(attention_span);
+    work->kv_pipeline_span=std::move(kv_pipeline_span);
     auto & host = impl_->session.prefetcher();
     if (!deferred) work->history = host.resolve(layer, position, work->selection);
     if (!early_enabled()) {
         work->dag.complete(miss_read, impl_->trace.now());
-        work->dag.fence({history_h2d}, impl_->trace.now(), "serial_no_early_upload");
+        impl_->finish_prediction(work->layer,work->position);
+        work->dag.start(history_h2d, impl_->trace.now());
+        work->dag.start(current_h2d, impl_->trace.now());
     }
-    work->dag.start(current_h2d, impl_->trace.now());
     std::vector<Half> mask;
+    if (early_enabled()) work->dag.start(current_h2d, impl_->trace.now());
     const auto elements=deferred?static_cast<std::size_t>(ggml_nelements(source)):half?half->size():0;
     const CurrentDeviceKv current_kv{layer,position,{device?device->data:nullptr,elements,device?device->memory:DeviceMemory::cuda},deferred};
     try {
         if (source) impl_->transport.bind_current(source,current_kv);
-        if (deferred) host.remember_selection(layer, position, work->selection);
         mask = impl_->device.prepare(work->history, work->selection, reuses_sync(),source?&current_kv:nullptr,
                                      work->archive_at_attention,
                                      impl_->session.budget().infllm_attention ? impl_->session.budget().local : 0);
         impl_->transport.clear_current();
+        if (early_enabled() && !work->archive_at_attention && !reuses_sync()) {
+            const auto completed=impl_->trace.now();
+            impl_->schedule_->fence({work->frame.block_h2d_ready},completed,"block_uploads_complete");
+        }
     } catch (...) { impl_->transport.clear_current(); throw; }
     for (const auto & lease : work->history) host.unpin(lease);
     work->history.clear();
@@ -1118,8 +1313,11 @@ std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t p
     const auto epoch=impl_->device.attention_epoch();
     if (impl_->events) impl_->events->arm(layer,epoch);
     if (!early_enabled()) {
-        work->dag.complete(current_h2d, impl_->trace.now(), "serial_upload_complete");
-        work->dag.start(attention, impl_->trace.now());
+        const auto completed=impl_->trace.now();
+        work->dag.complete(history_h2d, completed, "serial_upload_complete");
+        work->dag.complete(current_h2d, completed, "serial_upload_complete");
+        ++impl_->totals.history_ready_receipts;
+        work->dag.start(attention, completed);
     } else {
         if (reuses_sync()) {
             impl_->transport.wait_on_compute();
@@ -1131,48 +1329,39 @@ std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t p
                 const auto now=impl_->trace.now();
                 work->dag.complete(history_h2d,now,"attention_upload_dependency");
                 work->dag.complete(current_h2d,now,"attention_upload_dependency");
+                impl_->schedule_->fence({work->frame.block_h2d_ready},now,"attention_upload_dependency");
+                ++impl_->totals.history_ready_receipts;
                 work->dag.start(attention,now);
             }
         } else {
             work->dag.complete(current_h2d, impl_->trace.now(), "upload_complete");
+            ++impl_->totals.history_ready_receipts;
             work->dag.start(attention, impl_->trace.now());
         }
+        // 非 deferred 路径仍在 attention 派发前沿启动下一层预测读；
+        // deferred CUDA 路径已在 block_reads_ready 处提前启动。
+        if (!work->deferred_archive && impl_->mode != ScheduleMode::naive && impl_->session.geometry().layers > 1 &&
+            (work->archive_at_attention || !reuses_sync()))
+            impl_->next_layer(work);
         if (deferred && !work->archive_at_attention && !work->archive_from_projection)
-            impl_->transport.start_archive(impl_->device.current_slots({layer,position}), position);
+            impl_->transport.start_archive(impl_->device.current_slots({layer,position}), position,nullptr,false,layer);
         ++impl_->totals.worker_jobs;
         impl_->worker.submit([this, work,epoch] {
             std::lock_guard<std::mutex> lock(impl_->mutex);
             if (work->archive_at_attention) {
-                if (impl_->session.geometry().layers>1) impl_->next_layer(work);
                 impl_->progress_after_attention(work,epoch);
                 return;
             }
-            bool store_started = false;
             if (reuses_sync()) {
-                auto & host = impl_->session.prefetcher();
-                if (!work->deferred_archive && host.asynchronous_stores()) {
-                    // The append is complete and the write buffers do not
-                    // borrow the host slots that the copy stream still owns.
-                    impl_->start_store(work);
-                    store_started = true;
-                }
-                impl_->device.wait_transfers_coalesced();
+                impl_->device.wait_history_ready();
                 work->dag.complete(current_h2d, impl_->trace.now(), "shared_upload_batch");
+                impl_->schedule_->fence({work->frame.block_h2d_ready},impl_->trace.now(),"block_uploads_complete");
+                ++impl_->totals.history_ready_receipts;
                 work->dag.start(attention, impl_->trace.now());
+                if (!work->deferred_archive && impl_->session.geometry().layers > 1) impl_->next_layer(work);
             }
-            bool next_started=false;
-            if (work->deferred_archive) {
-                if (!work->archive_from_projection) work->dag.start(kv_d2h,impl_->trace.now());
-                if (impl_->session.geometry().layers>1) { impl_->next_layer(work); next_started=true; }
-                impl_->finish_archive(work);
-            }
-            // Dispatch the remaining I/O tasks at their shared frontier.
-            for (int remaining = 2-store_started-next_started; remaining; --remaining) {
-                const auto io = work->dag.ready({store_task,next_prefetch});
-                if (io.empty()) throw std::logic_error("post-attention I/O dependencies missing");
-                if (io.front() == next_prefetch) impl_->next_layer(work);
-                else impl_->start_store(work);
-            }
+            // Figure 11(c): next-layer SSD reads may run during attention;
+            // only next-layer H2D and current Store await its completion proof.
             impl_->progress_after_attention(work,epoch);
         });
     }
@@ -1190,14 +1379,22 @@ void GgmlPrefetch::completed(std::uint64_t epoch) {
     impl_->worker.join();
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->device.attention_pending() && epoch == impl_->device.attention_epoch()) {
-        ++impl_->totals.attention_fences; impl_->release_attention("attention_backend_complete",{},early_enabled());
+        impl_->release_attention("attention_backend_complete",{},early_enabled());
     }
 }
 void GgmlPrefetch::process_complete() {
     if (impl_->events) impl_->events->boundary(AttentionProof::process_boundary);
     impl_->worker.join();
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (impl_->device.attention_pending()) { ++impl_->totals.process_reused_fences; impl_->release_attention("process_synchronize_reuse"); }
+    if (impl_->device.attention_pending()) {
+        if (reuses_sync()) {
+            impl_->release_attention("process_synchronize_reuse");
+        } else {
+            impl_->transport.synchronize_compute();
+            if (impl_->events) impl_->events->retire_after_sync();
+            impl_->release_attention("explicit_fallback");
+        }
+    }
 }
 void * GgmlPrefetch::probability_compute_stream() const {
     return impl_->mode == ScheduleMode::sync_reuse ? impl_->transport.cuda_compute_stream() : nullptr;
@@ -1209,7 +1406,8 @@ void GgmlPrefetch::quiesce() {
     try { impl_->worker.join(); } catch (...) { error = std::current_exception(); }
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->transport.synchronize_compute(); impl_->transport.drain();
-    if (!error && impl_->device.attention_pending() && impl_->work && impl_->work->archive_at_attention &&
+    if (!error && impl_->device.attention_pending() && impl_->work &&
+        (impl_->work->archive_at_attention || impl_->work->archive_from_projection) &&
         impl_->work->dag.snapshot(kv_d2h).state==TaskState::running) {
         try {
             impl_->finish_archive(impl_->work);
@@ -1235,6 +1433,8 @@ void GgmlPrefetch::quiesce() {
     try {
         impl_->session.prefetcher().finish_stores();
         impl_->observe_stores();
+        if (impl_->prediction) impl_->finish_prediction(impl_->prediction->layer,impl_->prediction->position,
+            "prediction_canceled_at_quiesce");
     } catch (...) { if (!error) error = std::current_exception(); }
     for (const auto & frame : impl_->storing) {
         try { if (!frame->dag.finished()) frame->dag.abort(impl_->trace.now()); }

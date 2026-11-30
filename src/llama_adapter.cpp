@@ -491,11 +491,16 @@ struct AttentionNode::Impl {
                 std::uint32_t globals = 0;
                 for (std::int64_t i = 0; i < slots; ++i) {
                     if (from_half(mask[h * group * slots + i]) != 0.f) { if (padding < 0) padding = i; continue; }
-                    const auto marker = static_cast<std::uint32_t>(from_half(markers[h * slots + i]));
+                    const auto marker_value = from_half(markers[h * slots + i]);
                     std::uint32_t target;
-                    if (marker) {
+                    if (marker_value > 0.f) {
+                        const auto marker = static_cast<std::uint32_t>(marker_value);
                         if (marker <= local - recent || marker > local || p[marker - 1] != -1) throw std::logic_error("invalid or duplicate local slot");
                         target = marker - 1;
+                    } else if (marker_value < 0.f) {
+                        const auto rank = static_cast<std::uint32_t>(-marker_value - 1.f);
+                        if (rank >= total - local || p[local + rank] != -1) throw std::logic_error("invalid or duplicate historical rank");
+                        target = local + rank;
                     } else {
                         if (globals == total - local) throw std::logic_error("historical selection exceeds its budget");
                         target = local + globals++;
@@ -535,7 +540,8 @@ struct AttentionNode::Impl {
                 throw std::logic_error("InfLLM decode metadata shape");
             }
             for (std::int64_t i = 0; i < position_count; ++i) {
-                positions[i] = std::max(0, static_cast<int>(from_half(markers[i])) - 1);
+                const auto marker = from_half(markers[i]);
+                positions[i] = marker > 0.f ? static_cast<int>(marker) - 1 : 0;
             }
             auto * indices = positions + position_count;
             for (std::uint32_t kv_head = 0; kv_head < self.session.geometry().heads; ++kv_head) {
@@ -543,12 +549,13 @@ struct AttentionNode::Impl {
                 auto * row = indices + q * local;
                 std::fill_n(row, local, -1);
                 for (std::int64_t i = 0; i < slots; ++i) {
-                    const auto marker = static_cast<std::uint32_t>(from_half(markers[kv_head * slots + i]));
-                    if (!marker) continue;
-                    if (marker <= local - recent || marker > local || row[marker - 1] != -1) {
+                    const auto marker = from_half(markers[kv_head * slots + i]);
+                    if (marker <= 0.f) continue;
+                    const auto slot_marker = static_cast<std::uint32_t>(marker);
+                    if (slot_marker <= local - recent || slot_marker > local || row[slot_marker - 1] != -1) {
                         throw std::logic_error("invalid or duplicate InfLLM recent slot");
                     }
-                    row[marker - 1] = static_cast<std::int32_t>(q * slots + i);
+                    row[slot_marker - 1] = static_cast<std::int32_t>(q * slots + i);
                 }
                 for (std::uint32_t i = local - recent; i < local; ++i) {
                     if (row[i] < 0) throw std::logic_error("missing InfLLM recent slot");
@@ -1226,16 +1233,21 @@ AttentionAdapter::AttentionAdapter(const llama_model * model, const AttentionCon
     impl_->prefill_tile_tokens=options.prefill_tile_tokens;
     if (options.prefetch) impl_->placement=std::make_unique<WorkerPlacement>(options.io_cpu,options.coordinator_cpu);
     budget.validate(geometry);
-    const auto slots = options.prefetch_slots_per_head ? options.prefetch_slots_per_head : budget.cache_slots(geometry);
+    const auto schedule = parse_schedule_mode(options.schedule);
+    const auto base_slots = options.prefetch_slots_per_head ? options.prefetch_slots_per_head : budget.cache_slots(geometry);
+    // OL/SR 在当前层 H2D 仍占用主机槽时启动下一层 SSD Prefetch。
+    // 默认槽位按两帧预留，避免当前预测读尚未退休时压缩下一层预测工作集。
+    const auto slots = options.prefetch_slots_per_head ? base_slots :
+        std::min<std::uint64_t>(base_slots * (schedule == ScheduleMode::naive ? 1 : 2), geometry.blocks_per_head());
     const auto admission=std::max<std::uint64_t>(options.prefetch_queue_depth,static_cast<std::uint64_t>(geometry.heads)*slots*2);
     if (options.prefetch && admission>16384) throw std::invalid_argument("prefetch worker admission exceeds 16384 requests");
     impl_->session = std::make_unique<AttentionSession>(std::move(store), hp.n_head(), budget, options.sparse, prefill_tokens,
         options.selection_trace ? trace : std::filesystem::path{},
         options.selection_replay, options.prefetch ? make_threaded_uring_reader(options.prefetch_queue_depth,impl_->placement->io_cpu(),static_cast<std::uint32_t>(admission),options.per_completion_uploads) : nullptr,
-        options.prefetch_slots_per_head, options.prefetch_trace ? trace.parent_path() / "prefetch.jsonl" : std::filesystem::path{}, rope,
+        static_cast<std::uint32_t>(slots), options.prefetch_trace ? trace.parent_path() / "prefetch.jsonl" : std::filesystem::path{}, rope,
         options.prefetch_ahead);
     if (options.prefetch_trace) impl_->residency_trace = trace.parent_path() / "residency.jsonl";
-    impl_->schedule = parse_schedule_mode(options.schedule);
+    impl_->schedule = schedule;
     impl_->coalesce_uploads = options.coalesce_uploads;
     impl_->per_completion_uploads = options.per_completion_uploads;
     if (options.schedule_trace) impl_->schedule_trace = trace.parent_path() / "schedule.jsonl";

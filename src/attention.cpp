@@ -246,7 +246,10 @@ void RepresentativeIndex::observe_query_device(std::uint32_t layer, std::uint64_
     query_pending_[layer] = true;
 }
 void RepresentativeIndex::begin_probability_query(std::uint32_t layer, std::uint64_t position) {
-    finish_device_probabilities();
+    // The next device rank orders itself after this probability event and
+    // collects both receipts with one stream synchronization. A receipt from
+    // another layer cannot be ordered into this layer's selection.
+    if (pending_probability_ && pending_probability_->layer != layer) finish_device_probabilities();
     if (!budget_.infllm_attention || position != lengths_.at(layer) || position >= geometry_.capacity_tokens ||
         query_pending_.at(layer) || probability_lengths_[layer] != position) {
         throw std::logic_error("InfLLM query requires all preceding keys and attention probabilities");
@@ -257,10 +260,10 @@ void RepresentativeIndex::finish_query_for_rank_device() {
     if (ranker_) ranker_->finish_query_for_rank_device();
 }
 void RepresentativeIndex::append_keys_device(std::uint32_t layer, std::uint64_t position, DeviceKeys keys,void * compute_stream) {
-    const auto memory = direct_memory();
+    const auto memory = device_probabilities_ ? rank_memory() : direct_memory();
     if (!memory || position != lengths_.at(layer) || !query_pending_.at(layer)) throw std::invalid_argument("device representative append state");
     validate_device_keys(keys, *memory, kv_heads_, geometry_.dimension);
-    if (position >= history_start()) {
+    if (position >= history_start() && !device_probabilities_) {
         const auto relative = position - history_start();
         if (compute_stream) ranker_->build_append_device_on_compute(layer, relative, keys, compute_stream);
         else ranker_->build_append_device(layer, relative, keys);
@@ -427,14 +430,17 @@ void RepresentativeIndex::observe_device_probabilities(std::uint32_t layer, std:
         throw std::logic_error("device probability receipt has no matching appended keys");
     }
     const auto origin = first + 1 - std::min<std::uint64_t>(first + 1, budget_.local);
+    const auto end = first + count;
+    const auto mature_end = std::max<std::uint64_t>(budget_.initial, end - std::min<std::uint64_t>(end, budget_.local));
+    const auto block_end = (mature_end - budget_.initial) / geometry_.block_tokens;
     const ProbabilityFrame frame{layer, first, count, origin, kv, scores, key_major};
     if (compute_stream) {
         ranker_->submit_probability_update(frame, compute_stream, on_compute);
-        pending_probability_ = ProbabilityReceipt{layer, first + count};
+        pending_probability_ = ProbabilityReceipt{layer, end, block_end};
         return;
     }
     accept_probability_blocks(layer, ranker_->probability_update(frame));
-    probability_lengths_[layer] = first + count;
+    probability_lengths_[layer] = end;
 }
 void RepresentativeIndex::finish_device_probabilities() {
     if (!pending_probability_) return;
@@ -569,7 +575,7 @@ std::vector<std::vector<std::uint64_t>> RepresentativeIndex::rank_impl(
     void * cuda_ready_event, RankCompletion * completion) const {
     input.validate_shape();
     if (layer >= geometry_.layers || input.size() > geometry_.blocks_per_head() || input.remaining > budget_.total ||
-        (input.is_prefix() && (input.prefix_tokens > geometry_.block_tokens || input.size() > complete_blocks_[layer]))) {
+        (input.is_prefix() && (input.prefix_tokens > geometry_.block_tokens || input.size() > rankable_blocks(layer)))) {
         throw std::invalid_argument("block ranking shape or budget");
     }
     // Existing external rankers keep their explicit-list contract. CUDA consumes
@@ -599,22 +605,35 @@ std::vector<std::vector<std::uint64_t>> RepresentativeIndex::rank_impl(
         if (candidates.is_prefix()) { blocks.resize(candidates.size()); std::iota(blocks.begin(), blocks.end(), std::uint64_t{0}); }
         return ready(RankedBlocks(kv_heads_, blocks));
     }
+    // Validate external ranker output without allocating a set for every head.
+    // Candidate membership is already ordered, so one offset-stamp array is
+    // sufficient to detect duplicates as well as out-of-range blocks.
     const auto validate = [](const BlockCandidates & candidates, std::uint64_t needed,
                              std::uint32_t heads, std::uint32_t kv_heads, RankedBlocks result) {
         if (result.size() != heads) throw std::runtime_error("ranker returned wrong head count");
-        for (const auto & head : result) {
-            std::set<std::uint64_t> unique;
+        std::vector<std::uint32_t> seen(candidates.size(), 0);
+        std::uint32_t generation = 0;
+        const auto lists = candidates.shared_heads ? 1u : heads;
+        for (std::uint32_t head = 0; head < lists; ++head) {
+            if (++generation == 0) {
+                std::fill(seen.begin(), seen.end(), 0);
+                generation = 1;
+            }
             std::uint64_t covered = 0;
-            for (const auto block : head) {
+            for (const auto block : result[head]) {
                 const auto offset = candidates.is_prefix() ? block : static_cast<std::uint64_t>(
                     std::lower_bound(candidates.blocks.begin(), candidates.blocks.end(), block) - candidates.blocks.begin());
-                if (offset >= candidates.size() || candidates.block(offset) != block || !unique.insert(block).second || covered >= needed) {
+                if (offset >= candidates.size() || candidates.block(offset) != block || seen[offset] == generation || covered >= needed) {
                     throw std::runtime_error("ranker returned invalid, duplicate or excess block");
                 }
+                seen[offset] = generation;
                 covered += candidates.cost(offset);
             }
             if (covered < needed) throw std::runtime_error("ranker returned insufficient token coverage");
         }
+        if (candidates.shared_heads)
+            for (std::uint32_t head = 1; head < heads; ++head)
+                if (result[head] != result.front()) throw std::runtime_error("shared-head ranker returned different selections");
         result.resize(kv_heads);
         return result;
     };
@@ -733,7 +752,7 @@ template<class Query> static std::vector<HeadSelection> select_blocks_impl(const
     candidates.shared_heads = budget.shared_heads;
     if (budget.shared_heads) candidates.remaining -= candidates.remaining % geometry.block_tokens;
     if (candidates.remaining && budget.infllm_attention) {
-        candidates.prefix_blocks = std::min(budget.complete_history_blocks(geometry, position), representatives.complete_blocks(layer));
+        candidates.prefix_blocks = std::min(budget.complete_history_blocks(geometry, position), representatives.rankable_blocks(layer));
         candidates.prefix_tokens = geometry.block_tokens;
     } else if (candidates.remaining) {
         const auto first = budget.shared_heads ? 0 : initial_end / geometry.block_tokens;
@@ -749,21 +768,53 @@ template<class Query> static std::vector<HeadSelection> select_blocks_impl(const
     }
     auto assemble = [geometry, budget, initial_end, local_first, origin,
                            deterministic = std::move(deterministic)](const RankedBlocks & ranked) {
+        struct SelectedSpan { std::uint64_t begin, end; };
         std::vector<HeadSelection> result(geometry.heads);
         for (std::uint32_t head = 0; head < geometry.heads; ++head) {
-            auto & chosen = result[head].positions;
-            chosen = deterministic;
+            if (budget.shared_heads && head) {
+                result[head] = result[0];
+                continue;
+            }
+            std::vector<SelectedSpan> spans;
+            spans.reserve(ranked[head].size());
+            auto remaining = static_cast<std::uint64_t>(budget.total) - deterministic.size();
             for (const auto block : ranked[head]) {
+                if (!remaining) break;
                 const auto begin = std::max(initial_end, origin + block * geometry.block_tokens);
                 const auto end = std::min(local_first, origin + (block + 1) * geometry.block_tokens);
-                for (auto p = begin; p < end && chosen.size() < budget.total; ++p) chosen.push_back(p);
-                if (chosen.size() >= budget.total) break;
+                if (begin >= end) continue;
+                const auto count = std::min<std::uint64_t>(remaining, end - begin);
+                spans.push_back({begin, begin + count});
+                remaining -= count;
             }
-            std::sort(chosen.begin() + deterministic.size(), chosen.end());
-            std::rotate(chosen.begin() + initial_end, chosen.begin() + deterministic.size(), chosen.end());
-            for (const auto p : chosen) {
-                const auto block = p / geometry.block_tokens;
-                if (result[head].blocks.empty() || result[head].blocks.back() != block) result[head].blocks.push_back(block);
+            std::sort(spans.begin(), spans.end(), [](const auto & a, const auto & b) { return a.begin < b.begin; });
+            auto & chosen = result[head].positions;
+            chosen.reserve(static_cast<std::size_t>(budget.total));
+            // Merge the three already ordered ranges instead of sorting every
+            // selected token. HeadSelection.positions is a sorted logical view;
+            // staged_metadata assigns the reduction order separately.
+            std::uint64_t initial = 0;
+            std::uint64_t local = local_first;
+            std::size_t span = 0;
+            std::uint64_t selected = spans.empty() ? 0 : spans.front().begin;
+            const auto local_end = local_first + deterministic.size() - initial_end;
+            while (initial < initial_end || span < spans.size() || local < local_end) {
+                auto next = std::numeric_limits<std::uint64_t>::max();
+                if (initial < initial_end) next = std::min(next, initial);
+                if (span < spans.size()) next = std::min(next, selected);
+                if (local < local_end) next = std::min(next, local);
+                chosen.push_back(next);
+                const auto block = next / geometry.block_tokens;
+                if (result[head].blocks.empty() || result[head].blocks.back() != block)
+                    result[head].blocks.push_back(block);
+                if (initial < initial_end && next == initial) ++initial;
+                if (span < spans.size() && next == selected) {
+                    if (++selected == spans[span].end) {
+                        ++span;
+                        if (span < spans.size()) selected = spans[span].begin;
+                    }
+                }
+                if (local < local_end && next == local) ++local;
             }
         }
         return result;

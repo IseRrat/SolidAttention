@@ -172,17 +172,66 @@ void deferred_device() {
     require(transport.memory.empty() && !transport.copies.empty(), "deferred prepare waited for the copies");
     rejects([&] { (void) cache.attention_complete(cache.attention_epoch()); });
     rejects([&] { host.begin(0, 7); });
-    cache.wait_transfers_coalesced();
+    cache.wait_history_ready();
     require(transport.copies.empty() && transport.memory.size() == leases.size(), "batch acknowledgment lost copy receipts");
     rejects([&] { cache.prefetch_ready(); });
     require(cache.attention_complete(cache.attention_epoch()), "completed batch left the future attention reader unavailable");
     cache.finish(); host.finish();
 }
+// 上传完成即可把 CPU 源缓冲交给下一层 SSD 读；GPU 槽位仍保留给本层 attention。
+void next_layer_read_during_attention() {
+    struct Delayed final:solid::DeviceTransport {
+        struct Copy {std::uint32_t slot;const solid::Half * source;std::size_t count;bool done=false;};
+        std::map<std::uint64_t,Copy> pending;
+        std::map<std::uint32_t,std::vector<solid::Half>> memory;
+        std::uint64_t next=1;
+        std::uint64_t upload(std::uint32_t slot,const solid::KvBlock & block) override {
+            const auto id=next++;pending.emplace(id,Copy{slot,block.storage(),block.storage_size()});return id;
+        }
+        bool complete(std::uint64_t id,bool wait) override {
+            auto & copy=pending.at(id);
+            if (!copy.done && !wait) return false;
+            if (!copy.done) memory[copy.slot].assign(copy.source,copy.source+copy.count);
+            pending.erase(id);return true;
+        }
+        void drain() override {
+            for (auto & [id,copy]:pending) if (!copy.done) {memory[copy.slot].assign(copy.source,copy.source+copy.count);copy.done=true;}
+        }
+        std::uint64_t resident_bytes() const override {return 4096;}
+    } transport;
+    const solid::KvGeometry g{2,1,2,2,16,64,solid::KvLayout::interleaved};
+    auto file=std::make_unique<File>();auto reader=std::make_unique<Reader>(file.get(),2);auto * io=reader.get();
+    solid::FileKvStore store(g,std::move(file),16);fill(store,6);
+    solid::Prefetcher host(store,{4,1,1,1},3,std::move(reader));
+    const auto elements=static_cast<std::size_t>(g.block_tokens)*2*g.dimension;
+    auto bank=std::make_shared<std::vector<solid::Half>>(3*elements);
+    std::vector<solid::Half *> addresses;for (std::size_t i=0;i<3;++i) addresses.push_back(bank->data()+i*elements);
+    host.bind_shared_blocks(addresses,bank,true);
+    solid::DeviceCache cache(host,g,1,transport);
+    host.begin(0,6);store.append_interleaved(0,6,token(g,0,6));
+    const std::vector<solid::HeadSelection> selection{{{0,1,2,6},{}}};
+    const auto leases=host.resolve(0,6,selection);
+    std::map<std::uint32_t,std::vector<solid::Half>> expected;
+    (void) cache.prepare(leases,selection,true);
+    for (const auto & lease:leases) {
+        const auto & block=host.block(lease);expected[cache.find(lease.identity)->slot].assign(block.storage(),block.storage()+block.storage_size());host.unpin(lease);
+    }
+    const auto reads=io->submitted.size();
+    host.begin(1,6);host.poll();
+    require(io->submitted.size()==reads && host.pending_reads(),"next-layer SSD read overwrote an in-flight H2D source");
+    cache.wait_history_ready();host.poll();
+    require(io->submitted.size()>reads && cache.attention_pending(),"next-layer SSD read waited for current attention completion");
+    host.wait_reads();
+    require(transport.memory==expected,"next-layer SSD read corrupted the current GPU KV bank");
+    rejects([&] {cache.prefetch_ready();});
+    require(cache.attention_complete(cache.attention_epoch()),"current GPU readers were released before their completion proof");
+    cache.prefetch_ready();cache.finish();host.finish();
+}
 void batched_device() {
     const solid::KvGeometry g{1, 1, 2, 1, 16, 64, solid::KvLayout::interleaved};
     solid::MemoryKvStore store(g);
     fill(store, 6);
-    solid::Prefetcher host(store, {4, 1, 1, 1}, 4, std::make_unique<Reader>());
+    solid::Prefetcher host(store, {4, 1, 1, 1}, 4, std::make_unique<Reader>(),{},false);
     Transport transport;
     transport.batch_uploads=true;
     solid::DeviceCache cache(host,g,2,transport);
@@ -209,6 +258,137 @@ void batched_device() {
     require(transport.copies.empty() && cache.stats().uploads==leases.size(),"resident blocks were uploaded again");
     cache.finish();
     host.finish();
+}
+// 相同清单分别整批、逐次、乱序收取回执，实际上传的分组和目标槽位必须一致。
+void fixed_upload_groups() {
+    using Group=std::vector<std::pair<std::uint32_t,std::uint64_t>>;
+    struct GroupTransport final:Transport {
+        bool merge=true,fixed=true;
+        std::vector<Group> submitted;
+        bool coalesces_uploads() const override { return merge; }
+        bool fixed_upload_groups() const override { return fixed; }
+        std::uint64_t upload_batch(const std::vector<solid::DeviceUpload> & blocks) override {
+            const auto ticket=Transport::upload_batch(blocks);
+            Group group;
+            for (const auto & block:blocks) group.emplace_back(block.slot,block.block->first_position);
+            submitted.push_back(std::move(group));
+            return ticket;
+        }
+    };
+    for (const bool coalesce:{false,true}) {
+        std::map<std::pair<std::uint32_t,std::uint64_t>,std::uint32_t> expected_slots;
+        for (int delivery=0;delivery<3;++delivery) {
+            const solid::KvGeometry g{1,2,2,1,16,64,solid::KvLayout::interleaved};
+            auto file=std::make_unique<File>();
+            auto reader=std::make_unique<Reader>(file.get(),delivery==2?64:1);
+            reader->reverse=delivery==2;
+            solid::FileKvStore store(g,std::move(file),32); fill(store,6);
+            solid::Prefetcher host(store,{8,1,1,1},8,std::move(reader));
+            GroupTransport transport; transport.batch_uploads=true; transport.merge=coalesce;
+            solid::DeviceCache cache(host,g,2,transport); host.begin(0,6);
+            bool streamed=false;
+            if (delivery==0) { host.wait_reads(); cache.prefetch_ready(); }
+            else while (host.pending_reads()) {
+                host.poll(true); cache.prefetch_ready();
+                streamed|=host.pending_reads() && !transport.submitted.empty();
+            }
+            if (delivery==1) require(streamed,"fixed groups waited for every SSD group instead of their own members");
+            cache.wait_transfers();
+            require(cache.stats().uploads==host.prediction_plan().size(),"streaming prefetch did not upload every predicted block");
+            std::map<std::pair<std::uint32_t,std::uint64_t>,std::uint32_t> actual_slots;
+            for (const auto & id:host.prediction_plan()) {
+                solid::KvBlock block; store.read(id.layer,id.head,id.block,block);
+                const auto device=cache.find(id);
+                require(device && transport.memory.at(device->slot)==block.data,"fixed upload group changed its payload");
+                actual_slots.emplace(std::make_pair(id.head,id.block),device->slot);
+            }
+            if (delivery==0) expected_slots=actual_slots;
+            else require(expected_slots==actual_slots,"readiness order changed a predicted block destination slot");
+            cache.finish(); host.finish();
+        }
+    }
+    // 正式补读也使用同一规划器，整批与零散回执产生同一清单。
+    std::vector<Group> expected;
+    for (int delivery=0;delivery<3;++delivery) {
+        const solid::KvGeometry g{1,2,2,1,16,64,solid::KvLayout::interleaved};
+        solid::MemoryKvStore store(g); fill(store,8);
+        solid::Prefetcher host(store,{6,1,1,1},6,std::make_unique<Reader>(),{},false);
+        GroupTransport transport; transport.batch_uploads=true;
+        solid::DeviceCache cache(host,g,2,transport);host.begin(0,8);
+        auto leases=host.resolve_history(0,8,{{{0,1,2,4,5,8},{}},{{0,1,2,4,5,8},{}}},
+            [&](const auto & plan) { cache.begin_stage(plan); });
+        if (delivery==0) cache.stage_ready_batch(leases,{});
+        else {
+            auto ready=leases;
+            if (delivery==2) std::reverse(ready.begin(),ready.end());
+            for (const auto & lease:ready) cache.stage_ready_batch({lease},{});
+        }
+        cache.wait_transfers();
+        require(transport.submitted.size()==2,"formal correction groups did not merge contiguous host/device slots");
+        std::sort(transport.submitted.begin(),transport.submitted.end());
+        if (delivery==0) expected=transport.submitted;
+        else require(expected==transport.submitted,"formal correction completion order changed transfers");
+        for (const auto & lease:leases) host.unpin(lease);
+        cache.finish();host.finish();
+    }
+    // 预测只读完一部分时进入正式纠错，仍须正确补齐最终工作集。
+    for (const bool finish_prediction:{true,false}) {
+        const solid::KvGeometry g{1,1,2,1,16,64,solid::KvLayout::interleaved};
+        auto file=std::make_unique<File>();auto reader=std::make_unique<Reader>(file.get(),1);
+        reader->reverse=false;
+        solid::FileKvStore store(g,std::move(file),32);fill(store,8);
+        solid::Prefetcher host(store,{8,1,1,1},8,std::move(reader));
+        GroupTransport transport;transport.batch_uploads=true;
+        solid::DeviceCache cache(host,g,1,transport);host.begin(0,8);
+        if (finish_prediction) host.wait_reads();else host.poll(true);
+        cache.prefetch_ready();
+        const std::vector<solid::HeadSelection> actual{{{0,1,2,4,5,6,7,8},{}}};
+        auto past=host.resolve_history(0,8,actual,
+            [&](const auto & ids) {cache.begin_stage(ids);},{},{},false,
+            [&](const auto & ready) {cache.stage_ready_batch(ready,{});});
+        for (const auto & lease:past) host.unpin(lease);
+        store.append_interleaved(0,8,token(g,0,8));
+        auto all=host.resolve(0,8,actual);(void) cache.prepare(all,actual);
+        for (const auto & lease:all) {
+            const auto device=cache.find(lease.identity);
+            require(device && transport.memory.at(device->slot)==host.block(lease).data,"prediction/correction lost a fixed-group payload");
+            host.unpin(lease);
+        }
+        cache.attention_complete(cache.attention_epoch());cache.finish();host.finish();
+    }
+    // 预测块已在主机就绪但尚未上传时，正式计划不能把它们留在 Load 组里等待。
+    {
+        const solid::KvGeometry g{1,1,2,1,16,64,solid::KvLayout::interleaved};
+        auto file=std::make_unique<File>();auto reader=std::make_unique<Reader>(file.get());
+        solid::FileKvStore store(g,std::move(file),32);fill(store,8);
+        solid::Prefetcher host(store,{8,1,1,1},8,std::move(reader));
+        GroupTransport transport;transport.batch_uploads=true;
+        solid::DeviceCache cache(host,g,2,transport);host.begin(0,8);host.wait_reads();
+        const std::vector<solid::HeadSelection> actual{{{0,2,4,5,8},{}}};
+        auto leases=host.resolve_history(0,8,actual,
+            [&](const auto & ids) {cache.begin_stage(ids);},{},{},false,
+            [&](const auto & ready) {cache.stage_ready_batch(ready,{});});
+        cache.wait_transfers();
+        require(cache.stats().uploads==leases.size() && transport.submitted.size()==2,"formal Load group waited for a block owned by Prefetch");
+        for (const auto & lease:leases) {
+            solid::KvBlock expected;store.read(0,0,lease.identity.block,expected);
+            const auto device=cache.find(lease.identity);
+            require(device && transport.memory.at(device->slot)==expected.data,"mixed Prefetch/Load working set lost a payload");
+            host.unpin(lease);
+        }
+        cache.finish();host.finish();
+    }
+    // Naive 等整批就绪后直接大块提交，不经过逐组就绪队列。
+    {
+        const solid::KvGeometry g{1,2,2,1,16,64,solid::KvLayout::interleaved};
+        solid::MemoryKvStore store(g);fill(store,6);
+        solid::Prefetcher host(store,{8,1,1,1},8,std::make_unique<Reader>());
+        GroupTransport transport;transport.batch_uploads=true;transport.fixed=false;
+        solid::DeviceCache cache(host,g,2,transport);host.begin(0,6);
+        host.wait_reads();cache.prefetch_ready();
+        require(transport.submitted.size()==1 && transport.submitted.front().size()==12,"Naive bulk prefetch was split into fixed streaming groups");
+        cache.wait_transfers();cache.finish();host.finish();
+    }
 }
 }
 void selected_first(solid::KvLayout layout,std::size_t capacity) {
@@ -297,6 +477,51 @@ void completion_delivery(solid::KvLayout layout,bool fail_upload) {
     }
     cache.finish(); host.finish();
 }
+void late_prediction_hit_remains_prefetch() {
+    const solid::KvGeometry g{2,1,2,2,16,64,solid::KvLayout::interleaved};
+    const auto elements=static_cast<std::size_t>(g.block_tokens)*2*g.dimension;
+    auto file=std::make_unique<File>();
+    auto reader=std::make_unique<Reader>(file.get(),8);
+    auto * observe=reader.get();
+    observe->reverse=false;
+    solid::FileKvStore store(g,std::move(file),16);
+    fill(store,6);
+    solid::Prefetcher host(store,{6,1,3,1},2,std::move(reader));
+    auto bank=std::make_shared<std::vector<solid::Half>>(2*elements);
+    host.bind_shared_blocks({bank->data(),bank->data()+elements},bank,true);
+
+    host.begin(0,6);
+    const auto old=host.resolve_history(0,6,{{{0,1,2,3},{}}});
+    require(old.size()==2,"late prediction fixture did not occupy both shared slots");
+    const auto submitted=observe->submitted.size();
+    host.begin(1,6);
+    require(observe->submitted.size()==submitted && host.pending_predictions(),
+            "blocked predictions were admitted or dropped before formal selection");
+    for (const auto & lease:old) host.unpin(lease);
+
+    const auto misses=host.stats().missing_blocks;
+    bool pending_at_miss=false,pending_at_hit=false;
+    const auto leases=host.resolve_history(1,6,{{{2,4,5},{}}},{},
+        [&](const solid::SlotLease & lease) {
+            if (lease.identity.block==1) {
+                pending_at_miss=host.pending_predictions();
+            } else if (lease.identity.block==2) {
+                pending_at_hit=!host.pending_predictions();
+            }
+        });
+    require(pending_at_miss && pending_at_hit,"late predicted hit left the Prefetch lifecycle early");
+    require(host.stats().missing_blocks==misses+1,"late predicted hit was counted as a formal missing load");
+    for (const auto & lease:leases) {
+        solid::KvBlock expected;
+        store.read(lease.identity.layer,lease.identity.head,lease.identity.block,expected);
+        const auto & block=host.block(lease);
+        require(block.storage_size()==expected.data.size() &&
+                std::equal(expected.data.begin(),expected.data.end(),block.storage()),
+                "late prediction returned stale shared KV data");
+        host.unpin(lease);
+    }
+    host.finish();
+}
 void shared_prediction_admission(std::uint32_t slots) {
     const solid::KvGeometry g{2,1,2,2,16,64,solid::KvLayout::interleaved};
     const auto elements=static_cast<std::size_t>(g.block_tokens)*2*g.dimension;
@@ -342,10 +567,11 @@ void shared_prediction_admission(std::uint32_t slots) {
 int main() {
     try {
         slots(); prefix(); wrong_predictions(); read_error(solid::KvLayout::interleaved);
-        read_error(solid::KvLayout::separate); capacity(); on_demand_only(); device(); deferred_device(); batched_device();
+        read_error(solid::KvLayout::separate); capacity(); on_demand_only(); device(); deferred_device(); next_layer_read_during_attention(); batched_device(); fixed_upload_groups();
         for (const auto layout:{solid::KvLayout::separate,solid::KvLayout::interleaved}) for (const auto capacity:{1u,64u}) selected_first(layout,capacity);
         streaming(false); streaming(true);
         for (const auto layout:{solid::KvLayout::separate,solid::KvLayout::interleaved}) { completion_delivery(layout,false); completion_delivery(layout,true); }
+        late_prediction_hit_remains_prefetch();
         shared_prediction_admission(3); shared_prediction_admission(4);
         std::cout << "prefetch, correction, cancellation races, versions, host/device leases and stable slots passed\n";
         return 0;

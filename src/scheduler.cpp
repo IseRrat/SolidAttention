@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
-#include <set>
 #include <stdexcept>
 
 namespace solid {
@@ -81,152 +80,236 @@ void ScheduleTrace::flush() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stream_.is_open()) { stream_.flush(); if (!stream_) throw std::runtime_error("schedule trace flush failed"); }
 }
-// 建立任务依赖图并生成拓扑顺序；按固定任务单位计算关键路径及最晚开始序位（LST）。
-// 推理路径每个微任务使用一个单位；与最早开始序位相等的任务属于关键路径。
+// 连续图按入度推进并立即删除完成节点；局部层图保留本层状态供完成通知查询。
 TaskDag::TaskDag(std::vector<TaskSpec> specs, ScheduleTrace * trace, std::uint64_t frame, std::uint32_t layer,
-                 std::uint64_t position, ScheduleMode mode) : trace_(trace && trace->enabled() ? trace : nullptr), frame_(frame), layer_(layer), position_(position) {
-    if (specs.empty() || specs.size() > UINT32_MAX) throw std::invalid_argument("invalid DAG size");
-    tasks_.reserve(specs.size());
-    order_.reserve(specs.size());
-    for (auto & spec : specs) tasks_.push_back({std::move(spec)});
-    if (solid::trace::enabled() && std::any_of(tasks_.begin(), tasks_.end(), [](const auto & t) {
-        return t.spec.name == "kv_d2h_ready";
-    })) ranges_.resize(tasks_.size());
-    // 建立后继表和入度；拓扑遍历时，每完成一个前驱就减少后继的入度。
-    std::vector<std::size_t> indegree(tasks_.size());
-    std::vector<std::vector<std::uint32_t>> successors(tasks_.size());
-    std::vector<std::uint32_t> seen(tasks_.size(), UINT32_MAX);
-    for (std::uint32_t id = 0; id < tasks_.size(); ++id) {
-        const auto & spec = tasks_[id].spec;
-        if (spec.name.empty() || !spec.cost_units) throw std::invalid_argument("invalid task specification");
-        for (const auto before : spec.predecessors) {
-            if (before >= tasks_.size() || before == id || seen[before] == id) throw std::invalid_argument("invalid DAG edge");
-            seen[before] = id;
-            successors[before].push_back(id); ++indegree[id];
+                 std::uint64_t position, ScheduleMode mode,bool release_completed) :
+    release_completed_(release_completed),trace_(trace && trace->enabled()?trace:nullptr),mode_(mode) {
+    append_many(std::move(specs),frame,layer,position);
+}
+// 只在当前图发生变化且需要比较优先级时，按拓扑正向/反向遍历计算 CP 与 LST。
+void TaskDag::update_priorities() const {
+    if (!priorities_dirty_) return;
+    topology_.clear();makespan_=0;
+    for (const auto & [id,entry]:nodes_) {
+        entry.earliest=entry.tail=0;
+        entry.topo_remaining=static_cast<std::uint32_t>(entry.task.spec.predecessors.size());
+        if (!entry.topo_remaining) topology_.push_back(id);
+    }
+    for (std::size_t i=0;i<topology_.size();++i) {
+        const auto id=topology_[i];
+        const auto end=add(node(id).earliest,node(id).task.spec.cost_units);
+        makespan_=std::max(makespan_,end);
+        for (const auto after:node(id).successors) {
+            const auto & successor=node(after);
+            successor.earliest=std::max(successor.earliest,end);
+            if (!--successor.topo_remaining) topology_.push_back(after);
         }
     }
-    std::vector<std::uint32_t> queue;
-    queue.reserve(tasks_.size());
-    for (std::uint32_t id = 0; id < tasks_.size(); ++id) if (!indegree[id]) queue.push_back(id);
-    for (std::size_t i = 0; i < queue.size(); ++i) {
-        const auto id = queue[i]; order_.push_back(id);
-        for (const auto after : successors[id]) if (--indegree[after] == 0) queue.push_back(after);
-    }
-    if (order_.size() != tasks_.size()) throw std::invalid_argument("DAG contains a cycle");
-    // 正向求每个任务最早何时能开始，以及整张图的预计完成时间。
-    std::vector<std::uint64_t> earliest(tasks_.size()), tail(tasks_.size());
-    std::uint64_t makespan = 0;
-    for (const auto id : order_) {
-        for (const auto before : tasks_[id].spec.predecessors) earliest[id] = std::max(earliest[id], add(earliest[before], tasks_[before].spec.cost_units));
-        makespan = std::max(makespan, add(earliest[id], tasks_[id].spec.cost_units));
-    }
-    // 反向求后续最长耗时，倒推出各任务最晚何时开始才不推迟整张图。
-    for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
-        const auto id = *it;
-        for (const auto after : successors[id]) tail[id] = std::max(tail[id], add(tasks_[after].spec.cost_units, tail[after]));
-        tasks_[id].latest_start = makespan - add(tasks_[id].spec.cost_units, tail[id]);
-        tasks_[id].critical = tasks_[id].latest_start == earliest[id];
-    }
-    if (trace_) for (std::uint32_t id = 0; id < tasks_.size(); ++id) trace_->define(frame, layer, position, mode, id, tasks_[id].spec);
+    if (topology_.size()!=nodes_.size()) throw std::invalid_argument("DAG contains a cycle");
+    for (auto it=topology_.rbegin();it!=topology_.rend();++it)
+        for (const auto after:node(*it).successors)
+            node(*it).tail=std::max(node(*it).tail,add(node(after).task.spec.cost_units,node(after).tail));
+    priorities_dirty_=false;
 }
-// 检查指定任务的全部直接前驱是否已经完成。
-bool TaskDag::dependencies_complete(std::uint32_t task) const {
-    for (const auto before : tasks_.at(task).spec.predecessors) if (tasks_[before].state != TaskState::complete) return false;
-    return true;
+// 单任务追加复用批量构图入口，节点编号在完成回收后继续递增。
+std::uint32_t TaskDag::append(TaskSpec spec,std::uint64_t frame,std::uint32_t layer,std::uint64_t position) {
+    std::vector<TaskSpec> specs;specs.push_back(std::move(spec));
+    return append_many(std::move(specs),frame,layer,position).front();
 }
-// 找出尚未开始且前驱已完成的任务，并按关键路径、I/O、LST 排序。
-// candidates 为空时检查全图，否则只检查调用方给出的候选；返回顺序由调用方用于派发。
+// 校验批内拓扑后加入当前图；入度只统计尚未完成的前驱。
+std::vector<std::uint32_t> TaskDag::append_many(std::vector<TaskSpec> specs,std::uint64_t frame,
+                                               std::uint32_t layer,std::uint64_t position) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (specs.empty() || specs.size()>UINT32_MAX-next_id_) throw std::invalid_argument("invalid DAG append size");
+    const auto base=next_id_,count=static_cast<std::uint32_t>(specs.size());
+    auto & indegree=append_scratch_.indegree;auto & successors=append_scratch_.successors;
+    auto & queue=append_scratch_.order;
+    indegree.assign(count,0);queue.clear();
+    if (successors.size()<count) successors.resize(count);
+    for (auto & edges:successors) edges.clear();
+    for (std::uint32_t i=0;i<count;++i) {
+        const auto & spec=specs[i];
+        if (spec.name.empty() || !spec.cost_units) throw std::invalid_argument("invalid task specification");
+        for (auto it=spec.predecessors.begin();it!=spec.predecessors.end();++it) {
+            const auto before=*it;
+            if (before>=base+count || before==base+i || (before<base && nodes_.find(before)==nodes_.end()) ||
+                std::find(spec.predecessors.begin(),it,before)!=it) throw std::invalid_argument("invalid DAG edge");
+            if (before>=base) { ++indegree[i];successors[before-base].push_back(i); }
+        }
+    }
+    for (std::uint32_t i=0;i<count;++i) if (!indegree[i]) queue.push_back(i);
+    for (std::size_t i=0;i<queue.size();++i) for (const auto after:successors[queue[i]])
+        if (!--indegree[after]) queue.push_back(after);
+    if (queue.size()!=count) throw std::invalid_argument("DAG contains a cycle");
+    std::vector<std::uint32_t> ids(count);
+    for (std::uint32_t i=0;i<count;++i) {
+        const auto id=base+i;ids[i]=id;
+        auto & entry=nodes_.try_emplace(id).first->second;
+        entry.task.spec=std::move(specs[i]);entry.origin={frame,layer,position};
+    }
+    for (const auto id:ids) {
+        auto & entry=node(id);
+        for (const auto before:entry.task.spec.predecessors) {
+            auto & predecessor=node(before);
+            predecessor.successors.push_back(id);
+            if (predecessor.task.state!=TaskState::complete) ++entry.remaining;
+        }
+        if (trace_) trace_->define(frame,layer,position,mode_,id,entry.task.spec);
+    }
+    next_id_+=count;priorities_dirty_=true;
+    return ids;
+}
+// 仅给尚未开始的任务补边；完成的前驱不增加执行入度。
+void TaskDag::add_predecessor(std::uint32_t task,std::uint32_t before) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (task==before || nodes_.find(task)==nodes_.end() || nodes_.find(before)==nodes_.end())
+        throw std::invalid_argument("invalid DAG edge");
+    auto & entry=node(task);auto & predecessor=node(before);
+    if (entry.task.state!=TaskState::pending) throw std::logic_error("cannot add predecessor to a started task");
+    auto & edges=entry.task.spec.predecessors;
+    if (std::find(edges.begin(),edges.end(),before)!=edges.end()) throw std::invalid_argument("duplicate DAG edge");
+    edges.push_back(before);predecessor.successors.push_back(task);
+    if (predecessor.task.state!=TaskState::complete) ++entry.remaining;
+    priorities_dirty_=true;
+    try { update_priorities(); }
+    catch (...) {
+        edges.pop_back();predecessor.successors.pop_back();
+        if (predecessor.task.state!=TaskState::complete) --entry.remaining;
+        priorities_dirty_=true;throw;
+    }
+}
+// 返回当前图中的就绪任务：入度为零，再按关键路径、I/O、最小 LST 排序。
 std::vector<std::uint32_t> TaskDag::ready(const std::vector<std::uint32_t> & candidates) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::vector<std::uint32_t> ids;
-    std::vector<bool> seen(tasks_.size(),false);
-    // 同一候选只检查一次，符合启动条件时才加入就绪列表。
-    const auto consider=[&](std::uint32_t id) {
-        if (id<tasks_.size() && !seen[id]) {
-            seen[id]=true;
-            if (tasks_[id].state==TaskState::pending && dependencies_complete(id)) ids.push_back(id);
-        }
+    const auto ready_task=[&](std::uint32_t id) {
+        const auto found=nodes_.find(id);
+        return found!=nodes_.end() && found->second.task.state==TaskState::pending && !found->second.remaining;
     };
-    if (candidates.empty()) for (std::uint32_t id=0;id<tasks_.size();++id) consider(id);
-    else for (const auto id:candidates) consider(id);
-    // 比较就绪任务的派发优先级；同优先级与同 LST 时用任务编号固定顺序。
-    std::sort(ids.begin(), ids.end(), [&](auto a, auto b) {
-        const auto & x = tasks_[a]; const auto & y = tasks_[b];
-        if (x.critical != y.critical) return x.critical;
-        if (x.critical && x.latest_start != y.latest_start) return x.latest_start < y.latest_start;
-        // SSD 读写、主机上传与设备回传都归入 I/O 任务。
-        const auto io = [](TaskResource r) { return r == TaskResource::ssd || r == TaskResource::h2d || r == TaskResource::d2h; };
-        if (io(x.spec.resource) != io(y.spec.resource)) return io(x.spec.resource);
-        return x.latest_start == y.latest_start ? a < b : x.latest_start < y.latest_start;
+    if (candidates.empty()) {
+        ids.reserve(nodes_.size());
+        for (const auto & [id,entry]:nodes_) if (entry.task.state==TaskState::pending && !entry.remaining) ids.push_back(id);
+    } else {
+        ids.reserve(candidates.size());
+        for (const auto id:candidates) if (ready_task(id) && std::find(ids.begin(),ids.end(),id)==ids.end()) ids.push_back(id);
+    }
+    if (ids.size()<2) return ids;
+    update_priorities();
+    const auto critical=[&](std::uint32_t id) { return add(node(id).earliest,add(node(id).task.spec.cost_units,node(id).tail))==makespan_; };
+    const auto latest=[&](std::uint32_t id) { return makespan_-add(node(id).task.spec.cost_units,node(id).tail); };
+    const auto io=[](TaskResource r) {return r==TaskResource::ssd || r==TaskResource::h2d || r==TaskResource::d2h;};
+    std::sort(ids.begin(),ids.end(),[&](auto a,auto b) {
+        if (critical(a)!=critical(b)) return critical(a);
+        if (!critical(a) && io(node(a).task.spec.resource)!=io(node(b).task.spec.resource)) return io(node(a).task.spec.resource);
+        return latest(a)==latest(b)?a<b:latest(a)<latest(b);
     });
     return ids;
 }
-// 确认依赖已满足后，将任务标为运行中，保存开始时间并开启对应阶段记录。
-void TaskDag::start(std::uint32_t id, std::uint64_t now,const std::string & proof) {
+// 入度为零才可开始；局部图仍可检查同一层内的完成时间顺序。
+void TaskDag::start(std::uint32_t id,std::uint64_t now,const std::string & proof) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    auto & record = tasks_.at(id);
-    if (record.state != TaskState::pending || !dependencies_complete(id)) throw std::logic_error("task started before dependencies completed");
-    for (const auto before : record.spec.predecessors) if (now < tasks_[before].end_ns) throw std::logic_error("nonmonotonic task start");
-    record.start_ns = now; record.state = TaskState::running;
-    if (!ranges_.empty()) {
-        const auto * phase = record.spec.name == "kv_d2h_ready" ? "GPU->CPU Store" : nullptr;
-        if (phase) ranges_[id] = trace::Range(phase, layer_, position_);
+    auto & entry=node(id);auto & record=entry.task;
+    if (record.state!=TaskState::pending || entry.remaining) throw std::logic_error("task started before dependencies completed");
+    for (const auto before:record.spec.predecessors) if (now<node(before).task.end_ns) throw std::logic_error("nonmonotonic task start");
+    record.start_ns=now;record.state=TaskState::running;
+    if (!release_completed_ && trace::enabled() && record.spec.name=="kv_d2h_ready")
+        entry.range=trace::Range("KV archive completion",entry.origin.layer,entry.origin.position);
+    if (trace_) trace_->event(entry.origin.frame,id,"start",now,proof);
+}
+// 前驱完成后逐边减少后继入度；连续图同时删除该节点及其所有相邻边。
+void TaskDag::release_successors(std::uint32_t id) {
+    auto & entry=node(id);
+    ++completed_;
+    for (const auto after:entry.successors) --node(after).remaining;
+    if (!release_completed_) return;
+    for (const auto before:entry.task.spec.predecessors) {
+        auto & edges=node(before).successors;
+        edges.erase(std::remove(edges.begin(),edges.end(),id),edges.end());
     }
-    if (trace_) trace_->event(frame_, id, "start", now,proof);
+    for (const auto after:entry.successors) {
+        auto & edges=node(after).task.spec.predecessors;
+        edges.erase(std::remove(edges.begin(),edges.end(),id),edges.end());
+    }
+    nodes_.erase(id);--completed_;priorities_dirty_=true;
 }
-// 将运行中的任务标为完成，保存主机结束时间和可选设备耗时，结束阶段记录。
-void TaskDag::complete(std::uint32_t id, std::uint64_t now, const std::string & proof,std::optional<std::uint64_t> device_ns) {
+// 完成证明到达后才放行后继，释放完成节点前先结束其阶段标记。
+void TaskDag::complete(std::uint32_t id,std::uint64_t now,const std::string & proof,std::optional<std::uint64_t> device_ns) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    auto & record = tasks_.at(id);
-    if (record.state != TaskState::running || now < record.start_ns) throw std::logic_error("invalid task completion");
-    record.end_ns = now; record.state = TaskState::complete; record.device_ns=device_ns;
-    if (!ranges_.empty()) ranges_[id].finish();
-    if (trace_) trace_->event(frame_, id, "complete", now, proof,device_ns);
+    auto & entry=node(id);auto & record=entry.task;
+    if (record.state!=TaskState::running || now<record.start_ns) throw std::logic_error("invalid task completion");
+    record.end_ns=now;record.state=TaskState::complete;record.device_ns=device_ns;
+    entry.range.finish();
+    if (trace_) trace_->event(entry.origin.frame,id,"complete",now,proof,device_ns);
+    release_successors(id);
 }
-// 接收调用方提供的一份实际完成证明，按依赖顺序确认它覆盖的多个任务。
-// 本函数更新 DAG 状态；实际设备等待由调用方执行，复用同一证明可减少重复等待。
-void TaskDag::fence(const std::vector<std::uint32_t> & covered, std::uint64_t now, const std::string & proof) {
+// 可选任务放弃执行时同样释放其依赖；不伪造物理任务。
+void TaskDag::skip(std::uint32_t id,std::uint64_t now,const std::string & proof) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    auto & entry=node(id);auto & record=entry.task;
+    if (record.state!=TaskState::pending) throw std::logic_error("task skipped after start");
+    record.start_ns=record.end_ns=now;record.state=TaskState::complete;
+    if (trace_) trace_->event(entry.origin.frame,id,"skip",now,proof);
+    release_successors(id);
+}
+// 同一份完成证明按拓扑顺序放行多个微任务，保留同步点复用。
+void TaskDag::fence(const std::vector<std::uint32_t> & covered,std::uint64_t now,const std::string & proof) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (proof.empty() || covered.empty()) throw std::invalid_argument("fence requires a completion proof");
-    std::set<std::uint32_t> remaining(covered.begin(), covered.end());
-    if (remaining.size() != covered.size()) throw std::invalid_argument("duplicate task in fence");
-    // Validate all edges before mutating any task.
-    for (const auto id : remaining) {
-        if (tasks_.at(id).state == TaskState::complete || tasks_[id].state == TaskState::failed) throw std::logic_error("stale fence");
-        if (tasks_[id].state == TaskState::running && now < tasks_[id].start_ns) throw std::logic_error("nonmonotonic fence");
-        for (const auto before : tasks_[id].spec.predecessors) if (tasks_[before].state != TaskState::complete && !remaining.count(before)) {
-            throw std::logic_error("fence does not cover a prerequisite");
-        }
-        for (const auto before : tasks_[id].spec.predecessors) if (tasks_[before].state == TaskState::complete && now < tasks_[before].end_ns) {
-            throw std::logic_error("fence precedes its prerequisite");
+    auto ordered=covered;std::sort(ordered.begin(),ordered.end());
+    if (std::adjacent_find(ordered.begin(),ordered.end())!=ordered.end()) throw std::invalid_argument("duplicate task in fence");
+    for (const auto id:ordered) {
+        const auto & record=node(id).task;
+        if (record.state==TaskState::complete || record.state==TaskState::failed) throw std::logic_error("stale fence");
+        if (record.state==TaskState::running && now<record.start_ns) throw std::logic_error("nonmonotonic fence");
+        for (const auto before:record.spec.predecessors) {
+            const auto & prerequisite=node(before).task;
+            if (prerequisite.state!=TaskState::complete && !std::binary_search(ordered.begin(),ordered.end(),before))
+                throw std::logic_error("fence does not cover a prerequisite");
+            if (prerequisite.state==TaskState::complete && now<prerequisite.end_ns) throw std::logic_error("fence precedes its prerequisite");
         }
     }
-    for (const auto id : order_) if (remaining.count(id)) {
-        if (tasks_[id].state == TaskState::pending) start(id, now);
-        complete(id, now, proof);
+    update_priorities();
+    std::sort(ordered.begin(),ordered.end(),[&](auto a,auto b) {
+        return node(a).earliest==node(b).earliest?a<b:node(a).earliest<node(b).earliest;
+    });
+    for (const auto id:ordered) {
+        if (node(id).task.state==TaskState::pending) start(id,now);
+        complete(id,now,proof);
     }
 }
-// 中断图：将尚未结束的任务标为失败，并关闭其阶段记录，保留已经完成的任务状态。
+// 失败节点不会当作成功完成，也不会放行其后继。
 void TaskDag::abort(std::uint64_t now) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    for (std::uint32_t id = 0; id < tasks_.size(); ++id) if (tasks_[id].state != TaskState::complete && tasks_[id].state != TaskState::failed) {
-        tasks_[id].state = TaskState::failed;
-        if (!ranges_.empty()) ranges_[id].finish();
-        if (trace_) trace_->event(frame_, id, "failed", now);
+    for (auto & [id,entry]:nodes_) if (entry.task.state!=TaskState::complete && entry.task.state!=TaskState::failed) {
+        entry.task.state=TaskState::failed;
+        entry.range.finish();
+        if (trace_) trace_->event(entry.origin.frame,id,"failed",now);
     }
 }
-// 返回完整任务副本，包含名称、依赖和运行状态，供显式检查或诊断使用。
-TaskRecord TaskDag::task(std::uint32_t id) const { std::lock_guard<std::recursive_mutex> lock(mutex_); return tasks_.at(id); }
-// 仅复制状态、时间和优先级字段，供调度热路径查询，省去复制名称与依赖数组。
-TaskSnapshot TaskDag::snapshot(std::uint32_t id) const {
+// 查询当前节点是否仍在图中；已完成回收的节点不会成为新任务的前驱。
+bool TaskDag::has_task(std::uint32_t id) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    const auto & task = tasks_.at(id);
-    return {task.state,task.start_ns,task.end_ns,task.latest_start,task.critical,task.device_ns};
+    return nodes_.find(id)!=nodes_.end();
 }
-// 判断图中所有任务是否均已成功完成。
+// 返回本层保留记录或连续图中的在途任务，排序数据由当前图计算。
+TaskRecord TaskDag::task(std::uint32_t id) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);update_priorities();
+    auto record=node(id).task;
+    record.latest_start=makespan_-add(record.spec.cost_units,node(id).tail);
+    record.critical=add(node(id).earliest,add(record.spec.cost_units,node(id).tail))==makespan_;
+    return record;
+}
+// 热路径只复制任务状态与当前图的优先级，不复制名称及依赖数组。
+TaskSnapshot TaskDag::snapshot(std::uint32_t id) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);update_priorities();
+    const auto & entry=node(id);const auto & task=entry.task;
+    return {task.state,task.start_ns,task.end_ns,makespan_-add(task.spec.cost_units,entry.tail),
+        add(entry.earliest,add(task.spec.cost_units,entry.tail))==makespan_,task.device_ns};
+}
+// 连续图为空即完成；局部图按完成计数检查，失败任务仍保持未成功结束。
 bool TaskDag::finished() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return std::all_of(tasks_.begin(), tasks_.end(), [](const auto & task) { return task.state == TaskState::complete; });
+    return completed_==nodes_.size();
 }
 // 创建并命名常驻工作线程，按 cpu 参数设置亲和性，等线程初始化完成后返回。
 TaskWorker::TaskWorker(int cpu, const char * name) {

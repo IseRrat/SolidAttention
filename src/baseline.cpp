@@ -526,6 +526,9 @@ int main(int argc, char ** argv) {
                 {"prefill_probability_download_bytes",stats.prefill.probability_download_bytes},
                 {"prefill_mean_events",stats.prefill.retrieval_mean_events},{"prefill_mean_host_waits",stats.prefill.retrieval_mean_host_waits},
                 {"query_ready_event_waits",stats.ranking.query_ready_event_waits},
+                {"selection_probability_event_syncs",stats.ranking.probability_event_syncs},
+                {"selection_probability_stream_waits",stats.ranking.probability_rank_event_waits},
+                {"selection_rank_stream_syncs",stats.ranking.rank_stream_syncs},
                 {"block_tokens", config.attention.block_tokens}, {"context_budget_tokens", budget.total},
                 {"init_tokens", budget.initial}, {"local_tokens", budget.local}, {"representative_count", budget.representatives},
                 {"head_aggregation", budget.shared_heads ? "shared_across_heads" : "mean"},
@@ -594,15 +597,20 @@ int main(int argc, char ** argv) {
                     {"frames", schedule.frames}, {"tasks", schedule.tasks}, {"worker_jobs", schedule.worker_jobs},
                     {"block_frames",schedule.block_frames},{"block_tasks",schedule.block_tasks},
 
-                    {"completion_backend",schedule.completion_backend},{"device_event_completions",schedule.device_event_completions},
-                    {"device_boundary_fallbacks",schedule.device_boundary_fallbacks},
+                    {"completion_backend",schedule.completion_backend},
+                    {"selection_receipts",schedule.selection_receipts},
+                    {"history_ready_receipts",schedule.history_ready_receipts},
+                    {"attention_receipts",schedule.attention_receipts},
+                    {"attention_device_receipts",schedule.attention_device_receipts},
+                    {"attention_query_receipts",schedule.attention_query_receipts},
+                    {"attention_process_receipts",schedule.attention_process_receipts},
+                    {"attention_boundary_receipts",schedule.attention_boundary_receipts},
+                    {"attention_backend_receipts",schedule.attention_backend_receipts},
+                    {"attention_explicit_receipts",schedule.attention_explicit_receipts},
 
                     {"uploads_before_boundary",schedule.uploads_before_boundary},{"copy_event_queries",schedule.copy_event_queries},
                     {"coordinator_cpu",schedule.coordinator_cpu},
 
-                    {"query_reused_fences", schedule.query_reused_fences}, {"process_reused_fences", schedule.process_reused_fences},
-                    {"attention_receipt_reuses", schedule.attention_receipt_reuses},
-                    {"attention_fences", schedule.attention_fences}, {"fallback_fences", schedule.fallback_fences},
                     {"copy_event_waits", schedule.event_waits}, {"copy_batch_waits", schedule.batch_waits},
                     {"copy_stream_waits", schedule.stream_waits}, {"copy_batch_groups", schedule.batch_groups},
                     {"copy_events_coalesced", schedule.events_coalesced}, {"backend_drains", schedule.backend_drains},
@@ -620,6 +628,8 @@ int main(int argc, char ** argv) {
                 if (std::filesystem::exists(schedule_trace)) result["schedule_trace_sha256"] = solid::sha256_file(schedule_trace);
                 const auto block_trace=config.output.parent_path()/"schedule.blocks.jsonl";
                 if (std::filesystem::exists(block_trace)) result["block_schedule_trace_sha256"]=solid::sha256_file(block_trace);
+                const auto continuous_trace=config.output.parent_path()/"schedule.continuous.jsonl";
+                if (std::filesystem::exists(continuous_trace)) result["continuous_schedule_trace_sha256"]=solid::sha256_file(continuous_trace);
             }
             if (config.attention.selection_trace) result["selection_trace_sha256"] = solid::sha256_file(config.output.parent_path() / "selection.jsonl");
             if (!config.attention.selection_replay.empty()) result["selection_replay_sha256"] = solid::sha256_file(config.attention.selection_replay);

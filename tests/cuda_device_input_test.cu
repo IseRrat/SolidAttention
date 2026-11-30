@@ -314,8 +314,11 @@ void decode(int device,bool packed,solid::ScheduleMode mode,bool infllm=false,bo
     require(schedule.coalesce_uploads==coalesce_uploads,"CUDA transport ignored upload coalescing switch");
     if (!coalesce_uploads) require(schedule.historical_upload_ranges==schedule.historical_upload_blocks*(separate?2u:1u),
         "disabled coalescing still combined adjacent historical blocks");
+    require(schedule.selection_receipts==16 && schedule.history_ready_receipts==16 && schedule.attention_receipts==16,
+        "CUDA decode did not emit one receipt for each semantic sync frontier");
     if (mode==solid::ScheduleMode::sync_reuse) {
-        require(schedule.device_event_completions==16 && schedule.device_boundary_fallbacks==0,
+        require(schedule.attention_device_receipts==16 && schedule.attention_query_receipts==0 &&
+            schedule.attention_process_receipts==0 && schedule.attention_boundary_receipts==0,
             "CUDA graph replay replaced device completion events with CPU boundary receipts");
         require(schedule.archive_attention_reuses==16 && schedule.archive_separate_completions==0,
             "CUDA KV archive did not share the attention completion");
@@ -323,7 +326,8 @@ void decode(int device,bool packed,solid::ScheduleMode mode,bool infllm=false,bo
             "CUDA decode blocked the host on an attention upload batch");
         if (!infllm) require(after.ranking.builder_compute_appends==16,"CUDA decode waited for representative key append on the host");
     } else if (mode==solid::ScheduleMode::overlap) {
-        require(schedule.device_event_completions==16 && schedule.device_boundary_fallbacks==0,
+        require(schedule.attention_device_receipts==16 && schedule.attention_query_receipts==0 &&
+            schedule.attention_process_receipts==0 && schedule.attention_boundary_receipts==0,
             "CUDA overlap coordinator did not progress with native attention completion");
         require(schedule.archive_attention_reuses==0 && schedule.archive_separate_completions==16,
             "CUDA overlap did not retain independent KV archive completions");

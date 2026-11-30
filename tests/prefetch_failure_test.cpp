@@ -35,6 +35,8 @@ void failed_graph(solid::ScheduleMode mode,bool direct,bool copy_failure=false) 
     copies.fail_device_copy=copy_failure;
     std::unique_ptr<ggml_backend,decltype(&ggml_backend_free)> backend(ggml_backend_cpu_init(),ggml_backend_free);
     backend->device = &copies.device;
+    // CPU 计算与 D2H 已同步完成；该事件不覆盖独立复制队列中的待完成上传。
+    backend->iface.event_record=[](ggml_backend_t,ggml_backend_event_t) {};
     ggml_backend_cpu_set_n_threads(backend.get(),1);
     const solid::KvGeometry g{1,1,128,1,16,64,solid::KvLayout::interleaved};
     solid::AttentionSession session(std::make_unique<solid::MemoryKvStore>(g),1,{4,1,1,1},true,4,{}, {},std::make_unique<Reader>(),6);

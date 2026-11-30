@@ -59,6 +59,9 @@ struct RankerStats {
     std::uint64_t builder_rank_shared_waits = 0;
     std::uint64_t builder_compute_appends = 0;
     std::uint64_t query_ready_event_waits = 0;
+    std::uint64_t probability_event_syncs = 0;
+    std::uint64_t probability_rank_event_waits = 0;
+    std::uint64_t rank_stream_syncs = 0;
 };
 struct RepresentativeSeed {
     std::uint64_t length = 0;

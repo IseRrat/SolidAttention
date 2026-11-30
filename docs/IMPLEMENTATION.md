@@ -202,7 +202,7 @@
 
 2. **Q 前沿与提前补读**
 
-   已将设备 Q 就绪标量和 CPU 前沿接入模型图。CUDA 的 overlap 与 overlap+sync_reuse 在 Q 就绪前沿直接提交评分与 Top-K，随后返回模型图继续 KV 投影和交错转换；持久协调线程收取块编号、完成历史补读及上传。CPU 和 SYCL 的异步入口由协调线程完成选择。KV 就绪处汇合工作结果。异步入口借用的 Q 由图依赖保留至 KV 汇合或排空结束，原同步设备入口在返回前消费 Q。选择异常在 KV 前沿传递。任务图把选择和 KV 生成作为 Q 就绪后的两个分支。naive 保留串行路径。
+   已将设备 Q 就绪标量和 CPU 前沿接入模型图。CUDA 的 overlap 与 overlap+sync_reuse 在 Q 就绪前沿直接提交评分与 Top-K，随后返回模型图继续 KV 投影和交错转换；持久协调线程收取块编号、完成历史补读及上传。CPU 和 SYCL 的异步入口由协调线程完成选择。KV 就绪处汇合工作结果。异步入口借用的 Q 由图依赖保留至 KV 汇合或排空结束，原同步设备入口在返回前消费 Q。选择异常在 KV 前沿传递。任务图保留 `q_ready → select_task → kv_projection` 的硬依赖，保证当前 Q 的选块先于 KV 投影启动。naive 保留串行路径。
 
    SolidAttention 的 InfLLM 路径直接用设备上的 Q 做评分和 Top-K，代表向量继续由实际的近期 attention 概率生成。当前 token 的 K 从归档的 FP16 K/V 中提取，归档完成后接收本层近期概率。Offload＋Sparse 和 SolidAttention 沿用同一套候选块、评分规则和 25%／1K 总预算。
 
@@ -228,7 +228,7 @@
 
    [attention_events.hpp](../include/solid/attention_events.hpp)、[attention_events.cpp](../src/attention_events.cpp)、[scheduler.hpp](../include/solid/scheduler.hpp)、[scheduler.cpp](../src/scheduler.cpp)、[ggml_prefetch.cpp](../src/ggml_prefetch.cpp)、[attention_events_test.cpp](../tests/attention_events_test.cpp)、[native_completion_test.cpp](../tests/native_completion_test.cpp)。
 
-   `baseline.cpp` 将 attention 回执复用单列为 `attention_receipt_reuses`，调度轨迹使用 `attention_dependency_reuse` 完成证明。`prefetch_graph_test.cpp` 写出同口径的图运行计数，`schedule_ablation.py` 和 `test_schedule_tools.py` 核对这类证明及次数。
+   三个语义同步点分别统计为 `selection_receipts`、`history_ready_receipts` 和 `attention_receipts`。`attention_device/query/process/boundary/backend/explicit_receipts` 只拆分 Sync 3 的证明来源，不额外计为同步点；设备事件、query/process 边界和整图完成证明都只产生一条 attention 回执。`prefetch_graph_test.cpp`、`schedule_ablation.py` 和 `test_schedule_tools.py` 按同一口径核对轨迹与程序计数。
 
    CUDA 已接入原生事件和图捕获/重放通知；SYCL 已接入结束事件和带 epoch 的独立队列通知。协调线程据此释放旧工作集读者并推进后继上传，后继 Q 与请求边界也具有完成证明。早于后继边界的上传次数，以上传开始派发时的边界状态为准。
 
@@ -252,11 +252,11 @@
 
    CUDA `overlap+sync_reuse` 的设备 KV 路径允许历史上传在构建掩码和提交当前行时继续执行。计算流统一等待最后一个上传事件，协调线程用 attention 完成回执确认整个上传批次并归还槽位。下一层 SSD 请求可以先排队，暂时被上传占用的页锁定槽位在写入方归还后才接收新数据。调度轨迹核对共同上传依赖，CUDA 回归用例检查计算流等待和主机批次等待的次数。 [device_cache.hpp](../include/solid/device_cache.hpp)、[device_cache.cpp](../src/device_cache.cpp)、[prefetch.hpp](../include/solid/prefetch.hpp)、[prefetch.cpp](../src/prefetch.cpp)、[ggml_prefetch.cpp](../src/ggml_prefetch.cpp)、[schedule_ablation.py](../scripts/schedule_ablation.py)、[cuda_device_input_test.cu](../tests/cuda_device_input_test.cu)。
 
-   CUDA 在已有代表块无需发布的解码步，将代表分数更新与动态选块排入同一条流，等 Top-K 回传时一起检查更新和评分状态。需要发布新代表块或无需动态选块的步，在各自消费点确认更新完成。同步复用路径将当前 key 的追加放进 attention 计算流，共用 attention 回执，归档时验证相同 FP16 数据。结果记录选块等待复用及计算流追加次数。 [block_ranker.hpp](../include/solid/block_ranker.hpp)、[block_ranker.cu](../src/cuda/block_ranker.cu)、[attention.hpp](../include/solid/attention.hpp)、[attention.cpp](../src/attention.cpp)、[session.hpp](../include/solid/session.hpp)、[session.cpp](../src/session.cpp)、[baseline.cpp](../src/baseline.cpp)。
+   CUDA 在已有代表块无需发布的解码步，将代表分数更新与动态选块排入同一条流，等 Top-K 回传时一起检查更新和评分状态。需要发布新代表块时，候选数投影到本次概率更新即将定稿的完整块；rank stream 用 `cudaStreamWaitEvent` 等待概率完成事件，Selected-ID 回传的那一次 `cudaStreamSynchronize` 同时收取两份回执，主机随后只提交概率元数据，不再单独同步概率事件。无需动态选块时仍在消费点确认概率更新。同步复用路径将当前 key 的追加放进 attention 计算流，共用 attention 回执，归档时验证相同 FP16 数据。结果分别记录概率事件主机等待、概率到 rank 的流等待、rank stream 主机等待及计算流追加次数。 [block_ranker.hpp](../include/solid/block_ranker.hpp)、[block_ranker.cu](../src/cuda/block_ranker.cu)、[attention.hpp](../include/solid/attention.hpp)、[attention.cpp](../src/attention.cpp)、[session.hpp](../include/solid/session.hpp)、[session.cpp](../src/session.cpp)、[baseline.cpp](../src/baseline.cpp)。
 
    [attention_events.cpp](../src/attention_events.cpp)、[attention_events.cu](../src/cuda/attention_events.cu)、[cuda_completion.cuh](../include/solid/cuda_completion.cuh)、[attention_events.cpp](../src/sycl/attention_events.cpp)。
 
-   SolidAttention 的 CUDA `overlap+sync_reuse` 路径异步更新 InfLLM 代表。本层 attention 回执在模型计算流上捕获当前 FP16 K/V 和近期概率，随后代表队列等待捕获事件，执行原有 Key 追加、分数累加和代表生成内核。后续 FFN 只需排在输入捕获之后，CPU 在下一次 Q 前沿收取代表完成事件和完成块数量，每次模型计算结束及会话排空时收齐剩余结果。异步任务最多一份，快照大小由单 token 的 K/V 和近期概率窗口决定；错误状态通过固定页锁定缓冲区回传。
+   SolidAttention 的 CUDA `overlap+sync_reuse` 路径异步更新 InfLLM 代表。本层 attention 回执在模型计算流上捕获当前 FP16 K/V 和近期概率，随后代表队列等待捕获事件，执行原有 Key 追加、分数累加和代表生成内核。后续 FFN 只需排在输入捕获之后；CPU 在下一层 Q 前沿提交选块，由 rank stream 等待概率完成事件，并在 Selected-ID 回传时一并收取概率元数据。只有不发生设备 rank 的消费点才保留独立概率事件主机等待。异步任务最多一份，快照大小由单 token 的 K/V 和近期概率窗口决定；错误状态通过固定页锁定缓冲区回传。
 
    稀疏基线及其他调度模式沿用原版 InfLLM 的计算队列顺序：`llama_adapter.cpp` 取得本层 CUDA 计算队列，把代表更新排在后续 attention 结果节点和 FFN 之前；提交后返回 CPU，由下一次检索前沿收取回执。同队列更新直接读取借用的 K/V 和近期分数，省去独立输入快照及每层额外的 CPU 流同步。GPU 仍按代表更新、后续计算的顺序执行。会话和索引转发 `on_compute` 队列约定；ranker 销毁或失败排空时收取在途事件后释放缓冲。[llama_adapter.cpp](../src/llama_adapter.cpp)、[block_ranker.hpp](../include/solid/block_ranker.hpp)、[block_ranker.cu](../src/cuda/block_ranker.cu)、[attention.hpp](../include/solid/attention.hpp)、[attention.cpp](../src/attention.cpp)、[session.hpp](../include/solid/session.hpp)、[session.cpp](../src/session.cpp)。
 
@@ -409,6 +409,34 @@
    Naive 的 `next_layer_prefetch` 前驱改为本层 attention 完成，下一层预取从完成回执入口启动。当前 KV 进入每层写缓冲后，通过原有 `store_full_layer()` 提交满缓冲的异步写回，并收取真实写入完成回执。写缓冲仍按每层 32 KiB 合并。`schedule_ablation.py`、`test_schedule_tools.py` 对齐新的 Naive 依赖；`prefetch_test.cpp` 检查整批读完成边界，`prefetch_graph_test.cpp` 检查下一层读取启动位置、当前 KV 图依赖、连续解码输出与异步写入字节数。
 
    服务器独立构建目录 `build/naive-serial-check/` 完成 17 项 CPU 图、预取、生命周期及调度记录检查，InfLLM 三种调度的连续输出对照通过；10 项 Python 调度工具检查通过。三个修改的 C++ 文件使用现有 CUDA 配置单独编译通过，产物保存在 `build/naive-cuda-objects/`；检查日志位于 `results/server5090/naive-serial-fix/`。
+
+21. **连续 DAG 的入度推进与完成回收**
+
+   `scheduler.hpp`、`scheduler.cpp` 为节点维护未完成前驱数。前驱收到完成证明后，将每个后继的入度减一；处于待执行状态且入度为零的节点进入就绪集合。连续图随后删除该完成节点及其相邻边，释放任务名称、依赖数组和状态记录。节点编号继续递增，存储只保留在途任务。
+
+   就绪集合按关键路径、I/O、最小 LST 排序。优先级按当前图的拓扑正向与反向遍历计算，仅在图发生变化且需要比较时刷新；构图校验与排序复用工作区。共享完成证明按拓扑顺序逐个放行微任务。失败节点保留失败状态，其后继继续等待。
+
+   `ggml_prefetch.cpp` 为连续图开启完成即删除。新层通过 `next_id()` 分配编号；已完成的上一层 attention 和各层上一 token 归档不再保留前沿记录，也不再加入新任务的前驱。仍在执行的预测读取保留到下一层补读前沿的依赖边，完成时通过入度释放后继。局部层图保存本层完成状态供回调查询，随该层工作对象结束释放。
+
+   `ggml_prefetch.cpp` 在提交设备选块前记录 Q 已就绪的观察时间，并将其传入本层入口；选块提交与 Q 前沿使用同一时间，构图不推迟 Q 的就绪记录。
+
+   `scheduler_test.cpp` 检查前驱完成前后入度、共享完成证明、可选任务跳过、失败阻断及节点编号。每次删除完成节点后，与独立建立的剩余任务图核对关键路径、LST 和就绪排序。长解码检查累计追加 200,704 个任务，故意保留一笔未完成旧 I/O，同时在图中保留的节点峰值为 15，最后一笔 I/O 完成后图为空。
+
+   `prefetch_failure_test.cpp` 为同步 CPU 计算补充事件记录回调，使当前 KV 归档事件与独立复制队列的延迟上传分别验证。该回调表示 CPU 计算已同步完成，延迟上传仍由复制事件或队列排空完成。
+
+   服务器通过 4 项 CPU 核心检查和 16 项 CPU 模型图、同步复用及失败清理检查，CUDA runner 编译完成并更新服务器程序。检查日志保存在 `results/server5090/dag-retire-check/`。
+
+22. **下一层 SSD 预取与本层 attention 重叠**
+
+   `ggml_prefetch.cpp` 将图 11(c) 的两段预取分开处理：本层历史 KV 上传后，下一层的 SSD→CPU 预测读取可先执行；下一层 CPU→GPU 上传继续等待本层 attention 释放显存读者。同步复用路径先回收已完成的上传票据，仍在途的票据共用最后一笔上传的完成事件，随后释放 CPU 源缓冲。CPU 缓冲不再等到 attention 完成通知才回收，主机与显存工作区容量保持原配置。
+
+   `prefetch_test.cpp` 增加两层共用工作缓冲的检查：旧上传未完成时禁止覆盖 CPU 源数据；上传完成后，下一层 SSD 读取能在本层 attention 未完成时启动；这时显存中的本层 KV 保持原值，下一层上传在 attention 完成后放行。
+
+   `ggml_prefetch.cpp` 将主机端从 KV 入口到完成确认的范围改名为 `KV load + attention completion`，等待历史 KV 的范围命名为 `CPU Wait History KV`。当前 KV 回传的提交范围为 `GPU->CPU Store submit`，带层号和 token 位置；Nsight 根据范围内 CUDA 调用的关联号显示实际复制。`scheduler.cpp` 中跨线程等待归档证明的范围改名为 `KV archive completion`，独立于调度 JSON 开关，连续图不重复产生该范围。完成和中止均结束范围。`trace_test.cpp` 检查 JSON 关闭时的标记及中止清理。
+
+   `scripts/schedule_ablation.py` 的离线核对保留 Naive 在 attention 完成后启动下一层预取的依赖，OL 与 OL+SR 允许下一层 SSD 读取提前执行；单层归档路径保留追加当前 KV 的依赖。`test_schedule_tools.py` 增加下一层 SSD 预取发生在本层 attention 期间的记录检查，同时修正写回前驱的样例。11 项 Python 检查、3 项 CPU 核心检查与 16 项模型图及记录检查通过，CUDA runner 编译通过。
+
+   Qwen2.5-7B、16K 输入和 32 个输出 token 的 CUDA 短核验保存在 `results/server5090/next-layer-overlap-check/labels/`，使用 8 GiB 显存、16 GiB 主机内存、零 swap 和 `O_DIRECT`。Decode 请求读取 2,088,828,928 字节，容器块设备读取增量 2,088,861,696 字节。810 对能关联 CUDA 计算图的相邻层均观测到本层 attention 计算段与下一层 SSD 预取阶段重叠，重叠中位数 203.582 微秒。首个解码步另有 27 对采用非图执行，未计入这项计算图统计。token 16392 的第 22 层 GPU 计算段长 231.741 微秒，第 23 层 SSD 预取提前 269.612 微秒启动、在计算段结束后 472.903 微秒完成。GPU 时间取自 CUPTI 计算图活动，SSD 阶段取自主机请求批次的提交与回执；原始采集和逐层核对数据分别为 `nsys/short-sync-reuse.nsys-rep`、`overlap-proof.json`。
 
 ## 五、论文系统的工程接入
 

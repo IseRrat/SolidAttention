@@ -44,11 +44,13 @@ BlockStage::BlockStage(std::vector<BlockWork> blocks,ScheduleTrace * trace,std::
     for (std::size_t i=1;i<indices_.size();++i)
         if (indices_[i-1].first==indices_[i].first) throw std::invalid_argument("duplicate block stage identity");
     std::iota(copy_order_.begin(),copy_order_.end(),0);
-    std::sort(copy_order_.begin(),copy_order_.end(),[&](auto a,auto b) {
+    const auto copy_before=[&](auto a,auto b) {
         const auto & x=dispatch_[a].copy; const auto & y=dispatch_[b].copy;
         if (x.critical!=y.critical) return x.critical;
         return x.latest_start==y.latest_start?a<b:x.latest_start<y.latest_start;
-    });
+    };
+    if (!std::is_sorted(copy_order_.begin(),copy_order_.end(),copy_before))
+        std::sort(copy_order_.begin(),copy_order_.end(),copy_before);
     if (trace_) {
         std::vector<TaskSpec> tasks;
         std::vector<std::uint32_t> copies;
@@ -78,11 +80,13 @@ std::vector<BlockIdentity> BlockStage::read_order() const {
     std::vector<std::uint32_t> order;
     order.reserve(blocks_.size());
     for (std::uint32_t i=0;i<blocks_.size();++i) if (progress_[i].read_state==TaskState::pending) order.push_back(i);
-    std::sort(order.begin(),order.end(),[&](auto a,auto b) {
+    const auto read_before=[&](auto a,auto b) {
         const auto & x=dispatch_[a].read; const auto & y=dispatch_[b].read;
         if (x.critical!=y.critical) return x.critical;
         return x.latest_start==y.latest_start?a<b:x.latest_start<y.latest_start;
-    });
+    };
+    if (!std::is_sorted(order.begin(),order.end(),read_before))
+        std::sort(order.begin(),order.end(),read_before);
     std::vector<BlockIdentity> result;
     result.reserve(order.size());
     for (const auto i:order) result.push_back(blocks_[i].identity);

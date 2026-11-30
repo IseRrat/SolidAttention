@@ -89,11 +89,18 @@ def audit_schedule(path, mode, *, blocks=False):
     if blocks:
         return audit_block_frames(frames)
     totals = {"frames": len(frames), "tasks": 0, "critical_path_ns": 0, "miss_projection_overlap_ns": 0,
-              "query_reused_fences": 0, "process_reused_fences": 0, "attention_fences": 0, "fallback_fences": 0,"device_event_completions":0,"device_attention_ns":0,"attention_receipt_reuses":0}
-    proofs = {"query_dependency_reuse": "query_reused_fences", "process_synchronize_reuse": "process_reused_fences",
-              "attention_dependency_reuse": "attention_receipt_reuses",
-              "attention_backend_complete": "attention_fences", "explicit_fallback": "fallback_fences",
-              "attention_device_event": "device_event_completions", "attention_device_event_untimed": "device_event_completions"}
+              "selection_receipts": 0, "history_ready_receipts": 0, "attention_receipts": 0,
+              "attention_query_receipts": 0, "attention_process_receipts": 0,
+              "attention_boundary_receipts": 0, "attention_backend_receipts": 0,
+              "attention_explicit_receipts": 0, "attention_device_receipts": 0,
+              "device_attention_ns": 0}
+    proofs = {"query_dependency_reuse": "attention_query_receipts",
+              "process_synchronize_reuse": "attention_process_receipts",
+              "attention_dependency_reuse": "attention_boundary_receipts",
+              "attention_backend_complete": "attention_backend_receipts",
+              "explicit_fallback": "attention_explicit_receipts",
+              "attention_device_event": "attention_device_receipts",
+              "attention_device_event_untimed": "attention_device_receipts"}
     identities = set()
     single_layer = len({frame["identity"][0] for frame in frames.values() if frame["identity"] is not None}) == 1
     for frame in frames.values():
@@ -110,13 +117,14 @@ def audit_schedule(path, mode, *, blocks=False):
         append = "append_and_selection" if serial else "append_current_kv"
         edges = {"q_gpu_ready": [], "q_d2h_ready": ["q_gpu_ready"],
                  selection: [append, "q_d2h_ready"] if serial else ["q_d2h_ready"],
-                 "kv_projection_to_host": [] if serial else ["q_gpu_ready"],
+                 "kv_projection_to_host": [] if serial else [selection],
                  "kv_d2h_ready": ["kv_projection_to_host"], "miss_read_and_reconcile": [selection],
                  "history_h2d": ["miss_read_and_reconcile"] if serial else [selection],
-                 append: ["kv_d2h_ready"] if serial else ["kv_d2h_ready", "miss_read_and_reconcile", "history_h2d"],
-                 "current_h2d": [append, "history_h2d"] if serial else [append],
-                 "attention_until_boundary": ["current_h2d"], "buffered_ssd_store": [append],
-                 "next_layer_prefetch": ["attention_until_boundary"] if serial else ["current_h2d"]}
+                 append: ["kv_d2h_ready"] if serial else ["kv_d2h_ready", selection],
+                 "current_h2d": [append] if serial else [append],
+                 "attention_until_boundary": ["current_h2d", "history_h2d"] if serial else ["current_h2d"], "buffered_ssd_store": ["attention_until_boundary", append],
+                 # 下一层 SSD 预测读可与本层 attention 重叠；GPU 槽位的复用另受上传/读者依赖保护。
+                 "next_layer_prefetch": ["attention_until_boundary"] if serial else []}
         archive_proof = names["kv_d2h_ready"]["fence"]
         if archive_proof in ("kv_archive_copy_complete", SHARED_ARCHIVE_PROOF, PROJECTION_ARCHIVE_PROOF):
             if serial or names["kv_projection_to_host"]["fence"] != "kv_device_ready":
@@ -124,8 +132,8 @@ def audit_schedule(path, mode, *, blocks=False):
             if archive_proof == "kv_archive_copy_complete":
                 edges["kv_d2h_ready"] = ["current_h2d"]
             elif archive_proof == PROJECTION_ARCHIVE_PROOF:
-                if mode != "overlap":
-                    raise ValueError("independent projection archive proof outside overlap mode")
+                if mode == "naive":
+                    raise ValueError("independent projection archive proof outside overlap modes")
             elif mode != "overlap+sync_reuse":
                 raise ValueError("shared archive proof outside sync reuse mode")
             elif names["kv_d2h_ready"]["end"] < names["attention_until_boundary"]["end"]:
@@ -135,17 +143,14 @@ def audit_schedule(path, mode, *, blocks=False):
             if archive_proof == SHARED_ARCHIVE_PROOF:
                 edges["current_h2d"].remove("history_h2d")
                 edges["attention_until_boundary"].append("history_h2d")
-                edges["buffered_ssd_store"].append("attention_until_boundary")
-                edges["next_layer_prefetch"] = ["miss_read_and_reconcile"]
                 if any(names[name]["fence"] != "attention_upload_dependency" for name in ("history_h2d", "current_h2d")):
                     raise ValueError("CUDA uploads lack a shared attention completion proof")
             if single_layer:
                 edges["next_layer_prefetch"].append(append)
-        if names["next_layer_prefetch"]["fence"] in ("shared_attention_buffer_released", "shared_context_capacity_reached"):
-            edges["next_layer_prefetch"].append("attention_until_boundary")
         for name, task in names.items():
-            if {tasks[dep]["name"] for dep in task["deps"]} != set(edges[name]):
-                raise ValueError("recorded schedule dependencies differ from the execution pipeline")
+            actual = {tasks[dep]["name"] for dep in task["deps"]}
+            if actual != set(edges[name]):
+                raise ValueError(f"recorded schedule dependencies differ from the execution pipeline: {name}: expected {sorted(edges[name])}, got {sorted(actual)}")
         # Starts already validate acyclicity and predecessor completion. Resolve
         # in topological order so the audit does not depend on numeric task IDs.
         costs = {}
@@ -162,14 +167,17 @@ def audit_schedule(path, mode, *, blocks=False):
         totals["miss_projection_overlap_ns"] += max(0, min(miss["end"], kv["end"]) - max(miss["start"], kv["start"]))
         proof = names["attention_until_boundary"]["fence"]
         if proof not in proofs: raise ValueError("attention completion lacks a known proof")
-        if mode != "overlap+sync_reuse" and proof == "query_dependency_reuse":
-            raise ValueError("query reuse proof in a mode that requires attention completion")
+        if mode != "overlap+sync_reuse" and proof in ("query_dependency_reuse", "process_synchronize_reuse", "attention_dependency_reuse"):
+            raise ValueError("sync reuse proof in a mode that requires attention completion")
         if mode == "naive" and proof in ("attention_device_event", "attention_device_event_untimed"):
             raise ValueError("native attention proof in naive scheduling")
         if proof=="attention_device_event":
             if "device_ns" not in names["attention_until_boundary"]: raise ValueError("native attention completion lacks device timing")
             totals["device_attention_ns"]+=names["attention_until_boundary"]["device_ns"]
         totals[proofs[proof]] += 1
+        totals["selection_receipts"] += 1
+        totals["history_ready_receipts"] += 1
+        totals["attention_receipts"] += 1
     return totals
 
 # 逐块检查 SSD 读完后才上传、上传完成后才参与计算等依赖。
@@ -299,7 +307,7 @@ def report(manifest_path, atol=1e-3, rtol=1e-4):
                       "miss_projection_overlap_ns": "miss_projection_overlap_sum_ms",
                       "block_critical_path_ns": "block_observed_critical_path_sum_ms","device_attention_ns":"device_attention_event_ms"}.get(key, key)
             expected = actual / 1e6 if key.endswith("_ns") else actual
-            observed = recorded.get(metric, 0) if metric == "attention_receipt_reuses" else recorded[metric]
+            observed = recorded[metric]
             if type(observed) not in (int, float) or not math.isfinite(observed) or not math.isclose(observed, expected, rel_tol=1e-9, abs_tol=1e-8):
                 raise ValueError(f"schedule metric differs from trace: {metric}")
         if value["timing"]["decode_steps"] and not audit["frames"]:

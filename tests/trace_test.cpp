@@ -34,6 +34,14 @@ int main() {
         { solid::trace::ComputeScope qk("MUL_MAT", "keys", "infllm.QK.L2", nullptr); }
         { solid::trace::ComputeScope softmax("SOFT_MAX", "logits", "infllm.softmax.L2", nullptr); }
         { solid::trace::ComputeScope pv("MUL_MAT", "values", "infllm.PV.L2", nullptr); }
+        // 只开 NVTX、不打开调度 JSON，也应得到一条归档完成确认标记，区别于实际复制。
+        const std::vector<solid::TaskSpec> tasks{{"q",solid::TaskResource::gpu,{}},
+            {"kv_d2h_ready",solid::TaskResource::d2h,{0}}};
+        solid::TaskDag local(tasks,nullptr,1,7,2048);
+        solid::TaskDag continuous(tasks,nullptr,1,7,2048,solid::ScheduleMode::sync_reuse,true);
+        for (auto * dag:{&local,&continuous}) {dag->start(0,0);dag->complete(0,0);dag->start(1,0);dag->complete(1,0);}
+        solid::TaskDag aborted(tasks,nullptr,2,8,4096);
+        aborted.start(0,0);aborted.complete(0,0);aborted.start(1,0);aborted.abort(0);
         std::shared_ptr<solid::trace::Batch> current, receipt;
         {
             solid::trace::BatchContext batch(current, "SSD->CPU Prefetch", 2, 1024);

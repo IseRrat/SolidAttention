@@ -86,7 +86,7 @@ public:
     void drain() override { solid::ReadCompletion value{}; while (poll(value, true)) {} }
     solid::AsyncIoStats stats() const override { return counters; }
 };
-class Transport final : public solid::DeviceTransport {
+class Transport : public solid::DeviceTransport {
 public:
     struct Copy { std::uint32_t slot; const std::vector<solid::Half> * source; bool done = false; };
     std::map<std::uint64_t, std::vector<Copy>> copies;

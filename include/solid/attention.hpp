@@ -65,6 +65,13 @@ public:
     std::optional<DeviceMemory> rank_memory() const { return ranker_ ? ranker_->direct_memory() : std::optional<DeviceMemory>{}; }
     bool ready(std::uint32_t layer, std::uint64_t block) const;
     std::uint64_t complete_blocks(std::uint32_t layer) const { return complete_blocks_.at(layer); }
+    // A pending probability receipt may already describe fully mature blocks.
+    // Ranking waits for that receipt on its own stream before reading them.
+    std::uint64_t rankable_blocks(std::uint32_t layer) const {
+        const auto complete=complete_blocks_.at(layer);
+        return pending_probability_ && pending_probability_->layer==layer
+            ? std::max(complete,pending_probability_->block_end) : complete;
+    }
     double score(std::uint32_t layer, std::uint32_t head, std::uint64_t block, const std::vector<float> & query) const;
     std::vector<std::uint64_t> representative_positions(std::uint32_t layer, std::uint32_t head, std::uint64_t block) const;
     std::uint64_t resident_bytes() const;
@@ -99,7 +106,7 @@ private:
     std::unique_ptr<BlockRanker> ranker_;
     bool device_probabilities_ = false;
     bool device_only_representatives_ = false;
-    struct ProbabilityReceipt { std::uint32_t layer; std::uint64_t end; };
+    struct ProbabilityReceipt { std::uint32_t layer; std::uint64_t end, block_end; };
     std::optional<ProbabilityReceipt> pending_probability_;
     void accept_probability_blocks(std::uint32_t layer, const std::vector<BuiltRepresentatives> & built);
     void publish(BlockRanker & ranker, std::uint32_t layer, std::uint64_t first, std::uint64_t count) const;

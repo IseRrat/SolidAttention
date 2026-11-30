@@ -485,10 +485,14 @@ public:
         if (!probability_pending_) throw std::logic_error("no asynchronous probability receipt");
         DeviceScope scope(device_);
         try {
-            checked(cudaEventSynchronize(probability_done_), "collect probability receipt");
+            if (!probability_rank_synced_) {
+                checked(cudaEventSynchronize(probability_done_), "collect probability receipt");
+                ++stats_.probability_event_syncs;
+            }
             if (*probability_host_error_) throw std::runtime_error("non-finite probability keys or scores");
             auto result = commit_probability(*probability_pending_, probability_host_positions_, probability_host_scores_);
             probability_pending_.reset();
+            probability_rank_synced_ = false;
             return result;
         } catch (...) { fail(); throw; }
     }
@@ -556,6 +560,10 @@ public:
             if (compute_stream) {
                 checked(cudaEventRecord(probability_done_, queue), "record probability completion");
                 probability_pending_ = receipt;
+                // The next rank may consume this prefix after waiting on the
+                // event. Host metadata is still committed only at collection.
+                published_[frame.layer] = receipt.block_end;
+                probability_rank_synced_ = false;
                 return {};
             }
             checked(cudaStreamSynchronize(queue), "complete probability receipt");
@@ -863,11 +871,19 @@ public:
         check();
         candidates.validate_shape();
         if (pending_rank_) throw std::logic_error("previous rank receipt must be collected");
-        if (probability_pending_) throw std::logic_error("block ranking requires its preceding probability receipt");
+        if (probability_pending_ && probability_pending_->layer != layer)
+            throw std::logic_error("block ranking does not match its preceding probability receipt");
         if (deferred_query_ && (!device || *deferred_query_!=layer)) throw std::logic_error("ranking does not match deferred representative query");
         if (layer >= geometry_.layers ||
             candidates.size() > geometry_.blocks_per_head() ||
             candidates.remaining > budget_) throw std::invalid_argument("CUDA ranking shape or budget");
+        if (probability_pending_) {
+            DeviceScope scope(device_);
+            try {
+                checked(cudaStreamWaitEvent(stream_, probability_done_, 0), "order ranking after probability receipt");
+                ++stats_.probability_rank_event_waits;
+            } catch (...) { fail(); throw; }
+        }
         trace::Scope phase("GPU Score/select", layer,
             probability_local_ ? probability_lengths_[layer] : UINT64_MAX);
         if (candidates.is_prefix() && (candidates.prefix_tokens > geometry_.block_tokens || candidates.size() > published_[layer])) {
@@ -959,6 +975,8 @@ public:
         DeviceScope scope(device_);
         try {
             checked(cudaStreamSynchronize(stream_), "collect CUDA block ranking");
+            ++stats_.rank_stream_syncs;
+            if (probability_pending_) probability_rank_synced_ = true;
             if (deferred_query_) ++stats_.builder_rank_shared_waits;
             deferred_query_.reset();
             if (*rank_error_) throw std::runtime_error("non-finite CUDA representative score or block relevance");
@@ -1100,6 +1118,7 @@ private:
     std::vector<std::uint64_t> probability_lengths_, probability_matured_;
     std::uint32_t probability_initial_ = 0, probability_local_ = 0, probability_top_ = 0, probability_capacity_ = 0;
     std::optional<ProbabilityReceipt> probability_pending_;
+    bool probability_rank_synced_ = false;
     Half * probability_snapshot_keys_ = nullptr;
     float * probability_snapshot_scores_ = nullptr;
     void * probability_host_ = nullptr;

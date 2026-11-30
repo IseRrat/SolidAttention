@@ -18,12 +18,12 @@ def trace(mode):
     names = ["q_gpu_ready", "q_d2h_ready", "selection_ready" if serial else "selection", "kv_projection_to_host",
              "kv_d2h_ready", "miss_read_and_reconcile", "history_h2d", "append_and_selection" if serial else "append_current_kv",
              "current_h2d", "attention_until_boundary", "buffered_ssd_store", "next_layer_prefetch"]
-    deps = [[], [0], [7, 1] if serial else [1], [] if serial else [0], [3], [2], [5] if serial else [2],
-            [4] if serial else [4, 5, 6], [7, 6] if serial else [7], [8], [7], [9] if serial else [8]]
+    deps = [[], [0], [7, 1] if serial else [1], [] if serial else [2], [3], [2], [5] if serial else [2],
+            [4] if serial else [4, 2], [7], [8, 6] if serial else [8], [9, 7], [9] if serial else []]
     rows = [dict(event="define", frame=1, task=i, layer=0, position=3, mode=mode, name=name, resource="host",
                  predecessors=deps[i], estimate_ns=1, origin_ns=0, clock="steady_clock_ns") for i, name in enumerate(names)]
     # Use a topological serial trace for deterministic audit arithmetic.
-    order = [0, 1, 3, 4, 7, 2, 5, 6, 8, 10, 9, 11] if serial else [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 9]
+    order = [0, 1, 3, 4, 7, 2, 5, 6, 8, 9, 10, 11] if serial else list(range(12))
     for time, task in enumerate(order):
         rows.append(dict(event="start", frame=1, task=task, timestamp_ns=2*time, fence=""))
         proof = ("query_dependency_reuse" if mode == "overlap+sync_reuse" else "attention_backend_complete") if task == 9 else ""
@@ -144,6 +144,25 @@ class ScheduleToolsTests(unittest.TestCase):
             jsonlines(path, wrong)
             with self.assertRaises(ValueError): scheduling.audit_schedule(path, "overlap")
 
+    def test_next_layer_ssd_prefetch_can_overlap_current_attention(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "schedule.jsonl"
+            for mode in ("overlap", "overlap+sync_reuse"):
+                rows = trace(mode)
+                for row in rows[12:]:
+                    if row["task"] == 9 and row["event"] == "complete": row["timestamp_ns"] = 25
+                    if row["task"] == 10: row["timestamp_ns"] += 6
+                    if row["task"] == 11: row["timestamp_ns"] -= 3
+                rows = rows[:12] + sorted(rows[12:], key=lambda row: row["timestamp_ns"])
+                jsonlines(path, rows)
+                self.assertEqual(scheduling.audit_schedule(path, mode)["frames"], 1)
+                # 误加 attention 完成依赖时，这份提前执行记录必须被拒绝。
+                wrong = copy.deepcopy(rows)
+                wrong[11]["predecessors"] = [9]
+                jsonlines(path, wrong)
+                with self.assertRaisesRegex(ValueError, "before dependency completion"):
+                    scheduling.audit_schedule(path, mode)
+
     def test_block_audit_requires_read_copy_and_complete_join(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)/"schedule.blocks.jsonl"
@@ -182,7 +201,10 @@ class ScheduleToolsTests(unittest.TestCase):
             completion.update(fence="attention_device_event",device_ns=1234)
             jsonlines(path,good)
             audit=scheduling.audit_schedule(path,"overlap+sync_reuse")
-            self.assertEqual(audit["device_event_completions"],1)
+            self.assertEqual(audit["attention_device_receipts"],1)
+            self.assertEqual(audit["selection_receipts"],1)
+            self.assertEqual(audit["history_ready_receipts"],1)
+            self.assertEqual(audit["attention_receipts"],1)
             self.assertEqual(audit["device_attention_ns"],1234)
             for patch in ({"device_ns":-1},{"fence":"query_dependency_reuse"}):
                 wrong=copy.deepcopy(good)
@@ -200,9 +222,10 @@ class ScheduleToolsTests(unittest.TestCase):
             next(row for row in rows if row["event"]=="complete" and row["task"]==9)['fence']='attention_dependency_reuse'
             jsonlines(path,rows)
             audit=scheduling.audit_schedule(path,"overlap+sync_reuse")
-            self.assertEqual(audit['attention_receipt_reuses'],1)
-            self.assertEqual(audit['process_reused_fences'],0)
-            self.assertEqual(audit['attention_fences'],0)
+            self.assertEqual(audit['attention_boundary_receipts'],1)
+            self.assertEqual(audit['attention_process_receipts'],0)
+            self.assertEqual(audit['attention_backend_receipts'],0)
+            self.assertEqual(audit['attention_receipts'],1)
 
     def test_projection_archive_keeps_independent_completion_in_overlap(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -212,14 +235,14 @@ class ScheduleToolsTests(unittest.TestCase):
                 if row['event']=='define':
                     if row['task']==7: row['predecessors']=[4]
                     if row['task']==8: row['predecessors']=[3,5,6]
-                    if row['task']==11: row['predecessors']=[8,7]
+                    if row['task']==11: row['predecessors']=[7]
                 elif row['event']=='complete':
                     if row['task']==3: row['fence']='kv_device_ready'
                     if row['task']==4: row.update(fence=scheduling.PROJECTION_ARCHIVE_PROOF,device_ns=2)
                     if row['task']==9: row.update(fence='attention_device_event',device_ns=3)
             jsonlines(path,rows)
             audit=scheduling.audit_schedule(path,'overlap')
-            self.assertEqual(audit['device_event_completions'],1)
+            self.assertEqual(audit['attention_device_receipts'],1)
             self.assertEqual(audit['device_attention_ns'],3)
             wrong=copy.deepcopy(rows)
             next(r for r in wrong if r['event']=='complete' and r['task']==4)['fence']=scheduling.SHARED_ARCHIVE_PROOF
@@ -240,8 +263,8 @@ class ScheduleToolsTests(unittest.TestCase):
                 if row['task']==7: row['predecessors']=[4]
                 if row['task']==8: row['predecessors']=[3,5]
                 if row['task']==9: row['predecessors']=[8,6]
-                if row['task']==10: row['predecessors']=[7,9]
-                if row['task']==11: row['predecessors']=[5,7]
+                if row['task']==10: row['predecessors']=[9,7]
+                if row['task']==11: row['predecessors']=[7]
             stamp=0
             for task,event in [(0,'start'),(0,'complete'),(1,'start'),(1,'complete'),(2,'start'),(2,'complete'),
                                (3,'start'),(3,'complete'),(4,'start'),(5,'start'),(5,'complete'),(6,'start'),
@@ -255,7 +278,7 @@ class ScheduleToolsTests(unittest.TestCase):
                     if task==9: row.update(fence='attention_device_event',device_ns=1)
                 rows.append(row)
             jsonlines(path,rows)
-            self.assertEqual(scheduling.audit_schedule(path,'overlap+sync_reuse')['device_event_completions'],1)
+            self.assertEqual(scheduling.audit_schedule(path,'overlap+sync_reuse')['attention_device_receipts'],1)
             next(r for r in rows if r['event']=='define' and r['task']==10)['predecessors']=[7]
             jsonlines(path,rows)
             with self.assertRaisesRegex(ValueError,'dependencies differ'):

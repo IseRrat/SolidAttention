@@ -1,6 +1,7 @@
 // 显存 KV 槽位和传输接口；跟踪上传回执及 attention 对槽位的占用。
 #pragma once
 #include "solid/prefetch.hpp"
+#include <set>
 
 namespace solid {
 struct CurrentDeviceKv {
@@ -25,6 +26,8 @@ public:
     // any copy started by this call before returning control to the caller.
     virtual std::uint64_t upload(std::uint32_t slot, const KvBlock & block) = 0;
     virtual bool batches_uploads() const { return false; }
+    virtual bool coalesces_uploads() const { return true; }
+    virtual bool fixed_upload_groups() const { return true; }
     // All source blocks remain borrowed until the shared ticket completes.
     virtual std::uint64_t upload_batch(const std::vector<DeviceUpload> &) {
         throw std::logic_error("batched device KV transfer is disabled");
@@ -71,7 +74,7 @@ public:
     void prefetch_ready(const std::function<void()> & before_upload = {},bool individual=false);
     void reap_transfers();
     void wait_transfers();
-    void wait_transfers_coalesced();
+    void wait_history_ready();
     void stage(const std::vector<SlotLease> & host_leases);
     void begin_stage(const std::vector<BlockIdentity> & identities,std::optional<CurrentBlock> current = {});
     void stage_ready(const SlotLease & host_lease,const std::shared_ptr<BlockStage> & stage = {},
@@ -87,9 +90,10 @@ public:
     std::vector<Half> prepare(const std::vector<SlotLease> & host_leases, const std::vector<HeadSelection> & selection,
                               bool deferred_upload = false,const CurrentDeviceKv * current = nullptr,
                               bool keep_history_in_flight = false,std::uint32_t local_window = 0);
-    // Called only after the backend confirms attention completion.
-    // 收到对应 epoch 的计算完成通知后，释放本次 attention 对槽位的占用。
-    bool attention_complete(std::uint64_t epoch);
+    // Called only after the backend confirms attention completion. When the
+    // compute stream already waited on the upload events, their tickets may be
+    // acknowledged before the host retires the transfer records.
+    bool attention_complete(std::uint64_t epoch,bool uploads_acknowledged=false);
     std::uint64_t attention_epoch() const { return epoch_; }
     std::vector<std::uint32_t> current_slots(CurrentBlock current) const;
     bool attention_pending() const { return !attention_.empty(); }
@@ -98,6 +102,49 @@ public:
     DeviceCacheStats stats() const;
     std::optional<SlotLease> find(const BlockIdentity & id) const { return slots_.find(id); }
 private:
+    // 完整块清单先确定槽位与分组；回执只更新就绪状态，不改变组边界。
+    struct UploadMember {
+        BlockIdentity identity;
+        std::uint32_t slot,host_slot,group;
+        std::optional<SlotLease> ready;
+        bool resident=false,received=false;
+    };
+    struct UploadGroup {
+        std::uint32_t first,count,remaining;
+        bool submitted=false;
+        std::shared_ptr<BlockStage> stage;
+    };
+    // 预测上传独立于正式 Load 规划：pending 只包含尚未提交 H2D 的预测块。
+    struct PrefetchUploadBatch {
+        std::uint32_t layer;
+        std::uint64_t position;
+        std::set<BlockIdentity> identities;
+        std::set<BlockIdentity> pending;
+        std::shared_ptr<trace::Batch> phase;
+        bool retained=false;
+    };
+    std::optional<PrefetchUploadBatch> prefetch_upload_;
+    std::uint32_t prefetch_done_layer_ = UINT32_MAX;
+    std::uint64_t prefetch_done_position_ = UINT64_MAX;
+    PrefetchUploadBatch * prefetch_upload_batch();
+    void reconcile_prefetch_upload(const std::vector<BlockIdentity> & keep);
+    bool prefetch_upload_pending(const BlockIdentity & identity) const;
+    bool submit_prefetch_uploads(const std::vector<SlotLease> & leases,const std::shared_ptr<BlockStage> & stage,
+                                 const std::function<void()> & before_upload,bool individual=false);
+    std::vector<UploadMember> upload_members_;
+    std::vector<std::uint32_t> upload_order_;
+    std::vector<UploadGroup> upload_groups_;
+    std::vector<std::uint32_t> ready_upload_groups_;
+    std::size_t ready_upload_first_=0;
+    std::uint32_t upload_plan_layer_=UINT32_MAX;
+    std::uint64_t upload_plan_position_=UINT64_MAX;
+    bool upload_plan_formal_=false;
+    bool upload_layout_ready_=false;
+    void plan_uploads(std::vector<BlockIdentity> identities,bool formal,bool reuse=false);
+    bool prepare_upload_layout();
+    const UploadMember * upload_member(const BlockIdentity & identity) const;
+    void submit_upload_batch(const std::vector<SlotLease> & leases,const std::shared_ptr<BlockStage> & stage,
+                             const std::function<void()> & before_upload = {},const PrefetchUploadBatch * prefetch=nullptr);
     struct TransferSlot {
         std::optional<SlotLease> host;
         SlotLease device;
@@ -121,6 +168,7 @@ private:
     std::uint64_t epoch_ = 0;
     void poll_transfers(bool wait,std::optional<std::uint64_t> through = {});
     void retain(const std::vector<BlockIdentity> & identities);
+    void retain(const std::set<BlockIdentity> & identities);
     SlotLease upload(const SlotLease & host,const std::shared_ptr<BlockStage> & stage = {},
                      const std::function<void()> & before_upload = {});
     void upload_batch(const std::vector<SlotLease> & leases,const std::shared_ptr<BlockStage> & stage,
