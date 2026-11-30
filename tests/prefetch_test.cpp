@@ -565,6 +565,40 @@ void shared_prediction_admission(std::uint32_t slots) {
     }
     host.finish();
 }
+// Prefetch 收尾期间，已读好的完整块必须先上传，不能等待其余 SSD 读完。
+void finish_prefetch_streams_tail() {
+    for (const auto layout:{solid::KvLayout::interleaved,solid::KvLayout::separate})
+    for (const bool individual:{false,true}) for (const bool already_ready:{false,true}) {
+        const solid::KvGeometry g{1,2,2,1,16,64,layout};
+        auto file=std::make_unique<File>();
+        auto reader=std::make_unique<Reader>(file.get(),64);
+        auto * observe=reader.get();reader->reverse=false;
+        solid::FileKvStore store(g,std::move(file),32);fill(store,8);
+        solid::Prefetcher host(store,{8,1,1,1},8,std::move(reader));
+        Transport transport;transport.batch_uploads=true;
+        solid::DeviceCache cache(host,g,2,transport);host.begin(0,8);
+        const auto segments=layout==solid::KvLayout::interleaved?1u:2u;
+        if (already_ready) for (unsigned i=0;i<segments;++i) host.poll(true);
+        bool overlapped=false;
+        observe->before_wait=[&] {
+            if (observe->stats().completed_reads>=segments && host.pending_reads()) {
+                require(!transport.copies.empty(),"prefetch waited for later SSD blocks before uploading a ready block");
+                require(transport.memory.empty(),"prefetch synchronously waited for H2D while SSD reads remained");
+                overlapped=true;
+            }
+        };
+        cache.finish_prefetch(individual);
+        require(overlapped && !host.pending_reads() && transport.copies.empty(),
+                "prefetch boundary did not complete its streamed read/upload work");
+        require(cache.stats().uploads==host.prediction_plan().size(),"prefetch tail dropped predicted blocks");
+        for (const auto & id:host.prediction_plan()) {
+            solid::KvBlock expected;store.read(id.layer,id.head,id.block,expected);
+            const auto slot=cache.find(id);
+            require(slot && transport.memory.at(slot->slot)==expected.data,"streamed prefetch changed KV data");
+        }
+        cache.finish();host.finish();
+    }
+}
 int main() {
     try {
         slots(); prefix(); wrong_predictions(); read_error(solid::KvLayout::interleaved);
@@ -572,7 +606,7 @@ int main() {
         for (const auto layout:{solid::KvLayout::separate,solid::KvLayout::interleaved}) for (const auto capacity:{1u,64u}) selected_first(layout,capacity);
         streaming(false); streaming(true);
         for (const auto layout:{solid::KvLayout::separate,solid::KvLayout::interleaved}) { completion_delivery(layout,false); completion_delivery(layout,true); }
-        late_prediction_hit_remains_prefetch();
+        late_prediction_hit_remains_prefetch(); finish_prefetch_streams_tail();
         shared_prediction_admission(3); shared_prediction_admission(4);
         std::cout << "prefetch, correction, cancellation races, versions, host/device leases and stable slots passed\n";
         return 0;

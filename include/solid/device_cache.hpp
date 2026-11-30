@@ -72,6 +72,8 @@ public:
     // enqueue returns; the graph boundary may arrive during that enqueue.
     // 把预测阶段已经读好的块送往显卡；individual 控制逐块提交。
     void prefetch_ready(const std::function<void()> & before_upload = {},bool individual=false);
+    // 边收预测读盘回执边推进上传；完整预测集合读完、上传完后才返回。
+    void finish_prefetch(bool individual=false);
     void reap_transfers();
     void wait_transfers();
     void wait_history_ready();

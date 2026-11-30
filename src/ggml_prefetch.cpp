@@ -1173,12 +1173,9 @@ void GgmlPrefetch::select_impl(std::uint32_t layer, std::uint64_t position, cons
             work->dag.complete(select_task, impl_->trace.now());
             impl_->worker.notify_progress();
         }
-        // OL/SR 与 Naive 使用相同的完整 Prefetch 边界：预测 SSD 读取和
-        // 预测 H2D 全部结束后，才允许正式 Load 介入。
-        impl_->device.wait_transfers();
-        impl_->session.prefetcher().wait_reads();
-        impl_->device.prefetch_ready();
-        impl_->device.wait_transfers();
+        // 保留完整 Prefetch→Load 边界，但在等待预测 SSD 回执时持续上传，
+        // 不把尚未上传的预测尾部拖到整批读盘结束之后。
+        impl_->device.finish_prefetch(impl_->per_completion_uploads);
         work->dag.start(miss_read, impl_->trace.now());
         const bool admit_before_stage = work->deferred_archive && !impl_->transport.aliases_host_slots();
         auto & host = impl_->session.prefetcher();

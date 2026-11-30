@@ -443,6 +443,19 @@ void DeviceCache::prefetch_ready(const std::function<void()> & before_upload,boo
         (void) upload(lease,{},before_upload);
     }
 }
+void DeviceCache::finish_prefetch(bool individual) {
+    // 与 Load 相同，先发送已就绪块，再按当前回执批次继续上传。
+    // 不在读盘前等待旧 H2D，也不等整批 SSD 读完才上传尾部。
+    prefetch_ready({},individual);
+    const Prefetcher::ReadyBlock ready=individual ? Prefetcher::ReadyBlock{[this](const SlotLease & lease) {
+        stage_ready_completion(lease);
+    }} : Prefetcher::ReadyBlock{};
+    while (host_.pending_reads()) {
+        host_.poll(true,ready);
+        prefetch_ready({},individual);
+    }
+    wait_transfers();
+}
 void DeviceCache::stage(const std::vector<SlotLease> & host_leases) {
     if (!attention_.empty()) throw std::logic_error("stage before previous attention completed");
     wait_transfers();
