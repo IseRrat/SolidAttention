@@ -401,7 +401,14 @@ void KvStore::prepare_block(std::uint32_t layer, std::uint32_t head, std::uint64
     result.dimension = geometry_.dimension;
     result.capacity = geometry_.block_tokens;
     result.heads = geometry_.head_interleaved ? geometry_.heads : 1;
-    result.clear_storage(static_cast<std::size_t>(geometry_.block_tokens) * 2 * geometry_.cache_width());
+    const auto elements=static_cast<std::size_t>(geometry_.block_tokens)*2*geometry_.cache_width();
+    if (geometry_.head_interleaved && result.shared) {
+        if(result.shared->elements!=elements) throw std::invalid_argument("shared KV storage shape mismatch");
+        // Solid 的读盘/待写 KV 会覆盖全部有效 token；无需先在 CPU 把这些字节清零。
+        // 只清最后一个不完整块的 padding，仍由原完成事件保护读盘和 GPU 消费。
+        const auto used=static_cast<std::size_t>(result.valid_tokens)*2*geometry_.cache_width();
+        std::fill_n(result.storage()+used,elements-used,Half{0});
+    } else result.clear_storage(elements);
 }
 MemoryKvStore::MemoryKvStore(KvGeometry geometry) : KvStore(geometry), data_(geometry.layers), lengths_(geometry.layers, 0) {
     const auto elements = static_cast<std::size_t>(geometry.capacity_tokens) * geometry.heads * 2 * geometry.dimension;
