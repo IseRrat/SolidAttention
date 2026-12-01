@@ -8,7 +8,7 @@
 #include <cstring>
 
 namespace solid {
-enum class DeviceOp : std::uint32_t { none = 0, query_token = 1, consolidate_kv = 2, release_mask = 3, prefill_result = 4, kv_token = 5, attention_result = 6, local_keys = 7 };
+enum class DeviceOp : std::uint32_t { none = 0, query_token = 1, consolidate_kv = 2, release_mask = 3, prefill_result = 4, kv_token = 5, attention_result = 6, local_keys = 7, staged_indices = 8 };
 struct LocalKeysBinding { std::uint64_t ring = 0; std::uint32_t capacity = 0, reserved = 0; };
 inline constexpr std::size_t local_keys_offset = 48;
 inline LocalKeysBinding local_keys_binding(const ggml_tensor * tensor) {
@@ -40,6 +40,12 @@ inline bool device_op_supported(const ggml_tensor * tensor) {
             source->nb[2] >= static_cast<std::size_t>(source->ne[1])*source->nb[1];
     };
     switch (device_op(tensor)) {
+        case DeviceOp::staged_indices:
+            return a && a->type==GGML_TYPE_F16 && ggml_is_contiguous(a) &&
+                tensor->src[1] && tensor->src[1]->type==GGML_TYPE_F16 && ggml_is_contiguous(tensor->src[1]) &&
+                tensor->type==GGML_TYPE_I32 && tensor->ne[2]==2 && tensor->ne[3]==1 &&
+                a->ne[0]>0 && ggml_nelements(a)%tensor->ne[1]==0 &&
+                ggml_nelements(tensor->src[1])%(ggml_nelements(a)/tensor->ne[1])==0;
         case DeviceOp::local_keys: {
             const auto binding = local_keys_binding(tensor);
             return binding.ring && binding.capacity && a && a->type == GGML_TYPE_F16 && ggml_is_contiguous(a) &&
@@ -81,6 +87,9 @@ inline bool device_op_supported(const ggml_tensor * tensor) {
         default: return false;
     }
 }
+// CUDA attention 索引在设备上生成，避免 CPU 索引回调切断计算图。
+ggml_tensor * device_staged_indices(ggml_context * context, ggml_tensor * markers, ggml_tensor * mask,
+                                    std::uint32_t total, std::uint32_t heads, std::uint32_t local);
 // Pure graph operations: no CPU coordination side effects in captured kernels.
 // 生成依赖 Q 的小型控制节点，用于把 Q 就绪位置暴露给图回调。
 ggml_tensor * device_query_token(ggml_context * context, ggml_tensor * query, ggml_tensor * dependency = nullptr);

@@ -937,10 +937,17 @@ ggml_tensor * AttentionNode::build(ggml_context * context, ggml_tensor * query, 
             const auto global = total - local;
             const auto query_heads = impl_->session.query_heads();
             impl_->local_source_rows = keys->ne[1];
-            ggml_tensor * sources[]{markers, impl_->host};
-            impl_->metadata = ggml_custom_4d(context, GGML_TYPE_I32, total, g.heads, 2, 1,
-                                            sources, 2, Impl::staged_metadata, 1, impl_.get());
-            ggml_set_name(impl_->metadata, "infllm_staged_indices");
+            if (impl_->prefetch && impl_->direct==DeviceMemory::cuda) {
+                // mask 的根张量已经由 release_mask 放在 GPU；复用它的 marker
+                // 尾部，不再从 CPU 单独复制索引和 marker 视图。
+                auto * device_markers=ggml_view_1d(context,mask->view_src,slots*g.heads,marker_offset);
+                impl_->metadata=on_device(device_staged_indices(context,device_markers,mask,total,g.heads,local));
+            } else {
+                ggml_tensor * sources[]{markers, impl_->host};
+                impl_->metadata = ggml_custom_4d(context, GGML_TYPE_I32, total, g.heads, 2, 1,
+                                                sources, 2, Impl::staged_metadata, 1, impl_.get());
+                ggml_set_name(impl_->metadata, "infllm_staged_indices");
+            }
             auto * logical = ggml_view_3d(context, impl_->metadata, total, 1, g.heads,
                 total * sizeof(std::int32_t), total * sizeof(std::int32_t), total * g.heads * sizeof(std::int32_t));
             logical = ggml_reshape_2d(context, logical, total, g.heads);
@@ -1579,7 +1586,8 @@ ggml_tensor * adapter_attention(const llm_graph_context & graph, llm_graph_input
         // Both tables depend only on the completed host frontier. Schedule
         // them together before K copies/rotation/QK/PV; no CPU index node
         // should interrupt the GPU attention and probability gather.
-        ggml_backend_sched_set_tensor_backend(graph.sched, metadata, graph.backend_cpu);
+        if (device_op(metadata)!=DeviceOp::staged_indices)
+            ggml_backend_sched_set_tensor_backend(graph.sched, metadata, graph.backend_cpu);
         ggml_build_forward_expand(graph.gf, metadata);
     }
     // The prefetched bank is populated by the host frontier. Expand it before

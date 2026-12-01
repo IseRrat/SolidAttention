@@ -1,5 +1,6 @@
 // 构造 GGML 自定义节点及其 CPU 回调；设备实现由 CUDA/SYCL 后端接入。
 #include "solid/device_ops.hpp"
+#include <algorithm>
 #include "solid/kv_store.hpp"
 #include <stdexcept>
 
@@ -22,6 +23,30 @@ void forward(ggml_tensor * output, int ith, int, void *) {
                 for (std::int64_t d = 0; d < width; ++d) target[(h * tokens + t) * width + d] = p < 0 ? Half{0} :
                     p >= first ? current[((p - first) * heads + h) * 2 * width + d] :
                     ring[(p % binding.capacity * heads + h) * width + d];
+            }
+            break;
+        }
+        case DeviceOp::staged_indices: {
+            const auto total=output->ne[0], heads=output->ne[1];
+            const auto slots=ggml_nelements(output->src[0])/heads;
+            const auto group=ggml_nelements(output->src[1])/(slots*heads);
+            const int local=local_keys_binding(output).capacity;
+            const auto * markers=static_cast<const Half *>(output->src[0]->data);
+            const auto * mask=static_cast<const Half *>(output->src[1]->data);
+            auto * physical=static_cast<std::int32_t *>(output->data);
+            auto * logical=physical+total*heads;
+            for (std::int64_t h=0;h<heads;++h) {
+                auto * p=physical+h*total; auto * l=logical+h*total;
+                std::fill_n(p,total,-1); int padding=-1, globals=0;
+                for (std::int64_t i=0;i<slots;++i) {
+                    if (from_half(mask[h*group*slots+i])!=0.f) { if (padding<0) padding=i; continue; }
+                    const auto marker=from_half(markers[h*slots+i]);
+                    const auto target=marker>0.f ? static_cast<int>(marker)-1 : marker<0.f ?
+                        local+static_cast<int>(-marker-1.f) : local+globals++;
+                    GGML_ASSERT(target>=0 && target<total);
+                    p[target]=i; l[target]=i;
+                }
+                for (std::int64_t i=0;i<total;++i) if (p[i]<0) { GGML_ASSERT(padding>=0); p[i]=padding; l[i]=padding; }
             }
             break;
         }
@@ -59,6 +84,16 @@ ggml_tensor * make(ggml_context * context, ggml_type type, const std::int64_t * 
     return output;
 }
 }
+ggml_tensor * device_staged_indices(ggml_context * context, ggml_tensor * markers, ggml_tensor * mask,
+                                    std::uint32_t total, std::uint32_t heads, std::uint32_t local) {
+    const std::int64_t shape[]{total,heads,2,1};
+    ggml_tensor * sources[]{markers,mask};
+    auto * result=make(context,GGML_TYPE_I32,shape,sources,2,DeviceOp::staged_indices,"solid_staged_indices");
+    const LocalKeysBinding binding{0,local,0};
+    std::memcpy(reinterpret_cast<unsigned char *>(result->op_params)+local_keys_offset,&binding,sizeof(binding));
+    return result;
+}
+
 ggml_tensor * device_query_token(ggml_context * context, ggml_tensor * query, ggml_tensor * dependency) {
     const std::int64_t shape[]{1,1,1,1};
     ggml_tensor * sources[]{query, dependency};
