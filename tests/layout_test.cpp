@@ -103,6 +103,36 @@ void contiguous_plane_reads() {
     store.read(0, 1, 2, block);
     require(block.key(2)[0] == keys[7 * width], "block and range views disagree at dirty boundary");
 }
+// 共享整头交织缓冲：完整 SSD 覆盖、SSD/写缓冲混合尾块及 prefix 延伸。
+void shared_packed_reads() {
+    solid::KvGeometry g{1,2,3,4,12,64,solid::KvLayout::interleaved};g.head_interleaved=true;
+    auto file=std::make_unique<File>();auto * backing=file.get();
+    constexpr std::size_t width=12;
+    solid::FileKvStore store(g,std::move(file),3*width*sizeof(solid::Half));
+    const auto token=[](std::uint64_t p) { std::vector<solid::Half> v(width);
+        for(std::size_t d=0;d<width;++d) v[d]=static_cast<solid::Half>(100+p*width+d);return v; };
+    for(std::uint64_t p=0;p<7;++p) store.append_interleaved(0,p,token(p));
+    auto memory=std::make_shared<std::vector<solid::Half>>(4*width,solid::Half{0x7fff});
+    solid::KvBlock block;block.bind_shared(memory->data(),memory->size(),memory);
+    for(std::uint64_t b=0;b<2;++b) {
+        std::fill(memory->begin(),memory->end(),solid::Half{0x7fff});
+        const auto reads=store.plan_read(0,0,b,block);
+        require(reads.size()==1 && reads.front().bytes==(b?2:4)*width*sizeof(solid::Half),"packed read coverage changed");
+        // SSD 负责写的范围不应额外经过 CPU 清零；未用尾部仍必须为零。
+        for(std::size_t i=0;i<reads.front().bytes/sizeof(solid::Half);++i)
+            require((*memory)[i]==0x7fff,"CPU cleared bytes that the SSD will replace");
+        for(const auto & read:reads) backing->read_at(reinterpret_cast<unsigned char *>(memory->data())+read.buffer_offset,read.bytes,read.file_offset);
+        for(std::uint32_t t=0;t<block.valid_tokens;++t) {
+            const auto expected=token(b*4+t);
+            require(std::equal(expected.begin(),expected.end(),memory->begin()+t*width),"packed committed/dirty row mismatch");
+        }
+        for(std::size_t i=block.valid_tokens*width;i<memory->size();++i) require((*memory)[i]==0,"packed padding contains a stale row");
+    }
+    store.append_interleaved(0,7,token(7));
+    require(store.plan_read(0,0,1,block,3).empty(),"dirty prefix extension unexpectedly read SSD");
+    for(std::uint32_t t=0;t<4;++t) { const auto expected=token(4+t);
+        require(std::equal(expected.begin(),expected.end(),memory->begin()+t*width),"prefix extension damaged existing KV"); }
+}
 }
 int main() {
     try {
@@ -111,6 +141,7 @@ int main() {
         require(separate.read_bytes == interleaved.read_bytes && interleaved.read_bytes == 20480, "logical payload byte count");
         require(separate.write_requests == 2 * interleaved.write_requests && separate.write_bytes == interleaved.write_bytes, "write request consolidation");
         contiguous_plane_reads();
+        shared_packed_reads();
         std::cout << "interleaved payload, aligned offsets, tail and request accounting checks passed\n";
         return 0;
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
