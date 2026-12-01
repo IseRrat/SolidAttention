@@ -1,3 +1,4 @@
+#include "staged_indices_check.hpp"
 // 真实 CUDA 图内输入、当前 KV、归档与 attention 数值及依赖检查。
 #include "prefetch_fakes.hpp"
 #include "solid/device_ops.cuh"
@@ -341,6 +342,7 @@ int main(int argc,char ** argv) {
     try {
         if (argc>3) throw std::invalid_argument("unexpected device check argument");
         const int device=argc==3?std::stoi(argv[2]):0; checked(cudaSetDevice(device),"select device");
+        { std::unique_ptr<ggml_backend,decltype(&ggml_backend_free)> gpu(ggml_backend_cuda_init(device),ggml_backend_free); check_staged_indices(gpu.get()); }
         operations();
         for (bool packed:{false,true}) for (auto mode:{solid::ScheduleMode::naive,solid::ScheduleMode::overlap,solid::ScheduleMode::sync_reuse}) decode(device,packed,mode);
         for (auto mode:{solid::ScheduleMode::naive,solid::ScheduleMode::overlap,solid::ScheduleMode::sync_reuse}) decode(device,false,mode,true);

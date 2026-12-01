@@ -1318,12 +1318,8 @@ std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t p
     } catch (...) { impl_->transport.clear_current(); throw; }
     for (const auto & lease : work->history) host.unpin(lease);
     work->history.clear();
-    // 当前历史块的 H2D 源租约已经由 DeviceCache 接管，host slot 可以回收。
-    // 在 attention 前启动下一层 SSD Prefetch，既保持重叠，也保证下一层
-    // 的完整 Prefetch 边界不会等待仍被当前层占住的 host slot。
-    if (work->deferred_archive && impl_->mode != ScheduleMode::naive &&
-        impl_->session.geometry().layers > 1 && impl_->transport.defer_prefetch_slots())
-        impl_->next_layer(work);
+    // 下一层预测规划交给已有 worker，不能挡住当前层 GPU 图的提交。
+    // host 租约已经释放，worker 可与 attention 辅助数据准备并行。
     work->consumed = true;
     const auto epoch=impl_->device.attention_epoch();
     if (impl_->events) impl_->events->arm(layer,epoch);
@@ -1363,6 +1359,9 @@ std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t p
         ++impl_->totals.worker_jobs;
         impl_->worker.submit([this, work,epoch] {
             std::lock_guard<std::mutex> lock(impl_->mutex);
+            if (work->deferred_archive && impl_->mode != ScheduleMode::naive &&
+                impl_->session.geometry().layers > 1 && impl_->transport.defer_prefetch_slots())
+                impl_->next_layer(work);
             if (work->archive_at_attention) {
                 impl_->progress_after_attention(work,epoch);
                 return;
