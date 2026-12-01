@@ -1230,14 +1230,14 @@ std::vector<Half> GgmlPrefetch::decode_half(std::uint32_t layer, std::uint64_t p
                                           std::optional<DeviceQuery> serial_query,ggml_tensor * source) {
     return decode_impl(layer, position, {}, {}, {}, true, &kv, &keys, serial_query?&*serial_query:nullptr,source);
 }
-std::vector<Half> GgmlPrefetch::decode_device(std::uint32_t layer,std::uint64_t position,DeviceKeys keys,ggml_tensor * source) {
+std::vector<Half> GgmlPrefetch::decode_device(std::uint32_t layer,std::uint64_t position,DeviceKeys keys,ggml_tensor * source,std::vector<std::int32_t> * plan) {
     if (!source || !early_enabled()) throw std::invalid_argument("deferred KV requires a device source and an early query");
-    return decode_impl(layer, position, {}, {}, {}, true, nullptr, &keys, nullptr, source);
+    return decode_impl(layer, position, {}, {}, {}, true, nullptr, &keys, nullptr, source,plan);
 }
 // 当前 KV 汇合点：收取历史工作、安装数据，并按 Naive/OL/SR 模式处理归档与等待。
 std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t position, const std::vector<float> & query,
                                           const std::vector<float> & keys, const std::vector<float> & values, bool packed,
-                                          const std::vector<Half> * half, const DeviceKeys * device, const DeviceQuery * serial_query,ggml_tensor * source) {
+                                          const std::vector<Half> * half, const DeviceKeys * device, const DeviceQuery * serial_query,ggml_tensor * source,std::vector<std::int32_t> * plan) {
     trace::Range kv_pipeline_span("KV load + attention completion",layer,position);
     const auto current = impl_->work;
     const bool deferred = device && !half;
@@ -1309,7 +1309,7 @@ std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t p
         if (source) impl_->transport.bind_current(source,current_kv);
         mask = impl_->device.prepare(work->history, work->selection, reuses_sync(),source?&current_kv:nullptr,
                                      work->archive_at_attention,
-                                     impl_->session.budget().infllm_attention ? impl_->session.budget().local : 0);
+                                     impl_->session.budget().infllm_attention ? impl_->session.budget().local : 0,plan,plan?impl_->session.budget().total:0);
         impl_->transport.clear_current();
         if (early_enabled() && !work->archive_at_attention && !reuses_sync()) {
             const auto completed=impl_->trace.now();
@@ -1318,8 +1318,10 @@ std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t p
     } catch (...) { impl_->transport.clear_current(); throw; }
     for (const auto & lease : work->history) host.unpin(lease);
     work->history.clear();
-    // 下一层预测规划交给已有 worker，不能挡住当前层 GPU 图的提交。
-    // host 租约已经释放，worker 可与 attention 辅助数据准备并行。
+    // 沿用原来的下一层 SSD 启动前沿；缩短 attention 准备不能以晚读下一层为代价。
+    if (work->deferred_archive && impl_->mode != ScheduleMode::naive &&
+        impl_->session.geometry().layers > 1 && impl_->transport.defer_prefetch_slots())
+        impl_->next_layer(work);
     work->consumed = true;
     const auto epoch=impl_->device.attention_epoch();
     if (impl_->events) impl_->events->arm(layer,epoch);
@@ -1359,9 +1361,6 @@ std::vector<Half> GgmlPrefetch::decode_impl(std::uint32_t layer, std::uint64_t p
         ++impl_->totals.worker_jobs;
         impl_->worker.submit([this, work,epoch] {
             std::lock_guard<std::mutex> lock(impl_->mutex);
-            if (work->deferred_archive && impl_->mode != ScheduleMode::naive &&
-                impl_->session.geometry().layers > 1 && impl_->transport.defer_prefetch_slots())
-                impl_->next_layer(work);
             if (work->archive_at_attention) {
                 impl_->progress_after_attention(work,epoch);
                 return;

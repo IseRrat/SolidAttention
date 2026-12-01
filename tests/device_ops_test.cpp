@@ -90,6 +90,6 @@ void local_window() {
 }
 }
 int main() {
-    try { std::unique_ptr<ggml_backend,decltype(&ggml_backend_free)> cpu(ggml_backend_cpu_init(),ggml_backend_free); check_staged_indices(cpu.get()); run(); local_window(); std::cout<<"pure device graph operations, local Key window, FP16 bits and strided layout passed on CPU\n"; return 0; }
+    try { std::unique_ptr<ggml_backend,decltype(&ggml_backend_free)> cpu(ggml_backend_cpu_init(),ggml_backend_free); check_staged_indices(cpu.get()); check_compact_plan(cpu.get()); run(); local_window(); std::cout<<"pure device graph operations, local Key window, FP16 bits and strided layout passed on CPU\n"; return 0; }
     catch (const std::exception & error) { std::cerr<<error.what()<<'\n'; return 1; }
 }

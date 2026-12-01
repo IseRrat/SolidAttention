@@ -8,6 +8,15 @@
 
 namespace solid {
 namespace device_ops_detail {
+// 每个 query 头按紧凑计划生成逻辑 mask；不扫描整个 KV 槽位空间。
+static __global__ void compact_mask(const int * plan,std::uint16_t * output,int total,int group,int local,int count) {
+    for (int i=blockIdx.x*blockDim.x+threadIdx.x;i<count;i+=gridDim.x*blockDim.x) {
+        const int rank=i%total,head=(i/total)/group;
+        const int * row=plan+head*(total+2);
+        const bool valid=rank<local ? rank>=local-row[total] : rank<local+row[total+1];
+        output[i]=valid?0:0xfc00;
+    }
+}
 // 每个 KV 头独立构造物理/逻辑行号；保留历史 rank 和近期窗口顺序。
 static __global__ void staged_indices(const __half * markers,const __half * mask,int * output,
                                      int slots,int total,int heads,int group,int local) {
@@ -60,6 +69,10 @@ inline cudaError_t cuda_device_op(ggml_tensor * output, cudaStream_t stream) {
     const auto count = static_cast<std::uint64_t>(ggml_nelements(output));
     const auto grid = static_cast<unsigned>((count+255)/256 > 65535 ? 65535 : (count+255)/256);
     switch (device_op(output)) {
+        case DeviceOp::compact_mask:
+            device_ops_detail::compact_mask<<<grid,256,0,stream>>>(static_cast<const int *>(output->src[0]->data),
+                static_cast<std::uint16_t *>(output->data),output->ne[0],output->ne[2]/output->src[0]->ne[1],
+                compact_mask_binding(output).local,count); break;
         case DeviceOp::staged_indices: {
             const auto heads=output->ne[1],slots=ggml_nelements(output->src[0])/heads;
             device_ops_detail::staged_indices<<<heads,256,0,stream>>>(
@@ -87,7 +100,7 @@ inline cudaError_t cuda_device_op(ggml_tensor * output, cudaStream_t stream) {
                 output->src[1]->nb[1],output->src[0]->nb[2],output->src[1]->nb[2],output->ne[0]/2,output->ne[1],output->ne[2]); break;
         case DeviceOp::release_mask:
             device_ops_detail::copy_mask<<<grid,256,0,stream>>>(static_cast<const std::uint16_t *>(output->src[0]->data),
-                static_cast<std::uint16_t *>(output->data),count); break;
+                static_cast<std::uint16_t *>(output->data),count*ggml_type_size(output->type)/sizeof(std::uint16_t)); break;
         case DeviceOp::prefill_result:
         case DeviceOp::attention_result:
             if (output->data==output->src[0]->data) return cudaSuccess;

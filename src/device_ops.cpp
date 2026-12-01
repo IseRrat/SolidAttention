@@ -26,6 +26,18 @@ void forward(ggml_tensor * output, int ith, int, void *) {
             }
             break;
         }
+        case DeviceOp::compact_mask: {
+            const auto * plan=static_cast<const std::int32_t *>(output->src[0]->data);
+            auto * mask=static_cast<Half *>(output->data);
+            const auto total=output->ne[0],heads=output->src[0]->ne[1],group=output->ne[2]/heads;
+            const auto local=compact_mask_binding(output).local;
+            for (std::int64_t q=0;q<output->ne[2];++q) for (std::int64_t i=0;i<total;++i) {
+                const auto * row=plan+(q/group)*(total+2);
+                const bool valid=i<local ? i>=local-row[total] : i<local+row[total+1];
+                mask[q*total+i]=valid?Half{0}:Half{0xfc00};
+            }
+            break;
+        }
         case DeviceOp::staged_indices: {
             const auto total=output->ne[0], heads=output->ne[1];
             const auto slots=ggml_nelements(output->src[0])/heads;
@@ -84,6 +96,14 @@ ggml_tensor * make(ggml_context * context, ggml_type type, const std::int64_t * 
     return output;
 }
 }
+ggml_tensor * device_compact_mask(ggml_context * context,ggml_tensor * plan,std::uint32_t query_heads,std::uint32_t local) {
+    const std::int64_t shape[]{plan->ne[0]-2,1,query_heads,1};
+    auto * result=make(context,GGML_TYPE_F16,shape,&plan,1,DeviceOp::compact_mask,"solid_compact_mask");
+    const CompactMaskBinding binding{local,query_heads};
+    std::memcpy(reinterpret_cast<unsigned char *>(result->op_params)+48,&binding,sizeof(binding));
+    return result;
+}
+
 ggml_tensor * device_staged_indices(ggml_context * context, ggml_tensor * markers, ggml_tensor * mask,
                                     std::uint32_t total, std::uint32_t heads, std::uint32_t local) {
     const std::int64_t shape[]{total,heads,2,1};
@@ -130,7 +150,7 @@ ggml_tensor * device_consolidate_kv(ggml_context * context, ggml_tensor * key, g
 }
 ggml_tensor * device_release_mask(ggml_context * context, ggml_tensor * mask, ggml_tensor * kv, ggml_tensor * query) {
     ggml_tensor * sources[]{mask,kv,query};
-    return make(context,GGML_TYPE_F16,mask->ne,sources,query?3:2,DeviceOp::release_mask,"solid_device_release_mask");
+    return make(context,mask->type,mask->ne,sources,query?3:2,DeviceOp::release_mask,"solid_device_release_mask");
 }
 ggml_tensor * device_prefill_result(ggml_context * context,ggml_tensor * output,ggml_tensor * control,ggml_tensor * query,ggml_tensor * kv) {
     ggml_tensor * sources[]{output,control,query,kv};
