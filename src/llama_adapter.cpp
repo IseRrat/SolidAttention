@@ -984,12 +984,22 @@ ggml_tensor * AttentionNode::build(ggml_context * context, ggml_tensor * query, 
                 metadata=impl_->metadata;
             }
             const auto indices = [&](std::uint32_t count, std::uint32_t first) {
-                return on_device(ggml_cont(context, ggml_view_2d(context, metadata, count, g.heads,
-                    metadata->nb[1], first * sizeof(std::int32_t))));
+                auto * rows=ggml_view_2d(context, metadata, count, g.heads,
+                    metadata->nb[1], first * sizeof(std::int32_t));
+                // CUDA get_rows 已支持索引的头间步长，无需另复制成连续索引。
+                return impl_->compact_plan ? rows : on_device(ggml_cont(context,rows));
             };
             auto * local_indices = indices(local, 0);
             auto * global_indices = global ? indices(global, local) : nullptr;
             const auto gather = [&](ggml_tensor * rows, ggml_tensor * ids) {
+                if(impl_->compact_plan) {
+                    // 复用 llama.cpp 已有的 F16-output CUDA get_rows；公开 builder
+                    // 固定输出 F32，故在此构造同一种图节点，省去 F16→F32→F16。
+                    auto * output=ggml_new_tensor_4d(context,GGML_TYPE_F16,rows->ne[0],ids->ne[0],ids->ne[1],ids->ne[2]);
+                    output->op=GGML_OP_GET_ROWS;
+                    output->src[0]=rows;output->src[1]=ids;
+                    return on_device(output);
+                }
                 return on_device(ggml_cast(context, on_device(ggml_get_rows(context, rows, ids)), GGML_TYPE_F16));
             };
             auto * local_values = gather(values, local_indices);
