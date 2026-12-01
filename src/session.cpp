@@ -188,7 +188,21 @@ std::vector<float> AttentionSession::infllm_prefill(std::uint32_t layer, std::ui
                 const auto rows = positions.size();
                 const auto stride = static_cast<std::size_t>(2) * g.dimension;
                 prefill_tile_.resize(rows * g.heads * stride);
-                for (std::uint32_t head = 0; head < g.heads; ++head) {
+                if (g.head_interleaved) {
+                    auto & file = dynamic_cast<FileKvStore &>(*store_);
+                    const auto token_stride = 2 * kwidth;
+                    std::size_t i = 0;
+                    while (i < rows && positions[i] < position) {
+                        const auto begin = i++;
+                        while (i < rows && positions[i] < position && positions[i] == positions[i - 1] + 1) ++i;
+                        file.read_head_rows(layer, positions[begin], static_cast<std::uint32_t>(i - begin),
+                                            prefill_tile_.data() + begin * token_stride);
+                    }
+                    for (; !archived && i < rows; ++i) {
+                        const auto source = (positions[i] - position) * token_stride;
+                        std::copy_n(current.data() + source, token_stride, prefill_tile_.data() + i * token_stride);
+                    }
+                } else for (std::uint32_t head = 0; head < g.heads; ++head) {
                     auto * target = prefill_tile_.data() + head * rows * stride;
                     std::size_t i = 0;
                     while (i < rows && positions[i] < position) {
@@ -207,7 +221,7 @@ std::vector<float> AttentionSession::infllm_prefill(std::uint32_t layer, std::ui
                     DeviceOutput{device_output.data + start * qwidth, count * qwidth, device_output.memory} : DeviceOutput{};
                 device = prefill_->sparse({position, count, scale, budget_.local, *rope_, positions, batch,
                                            prefill_tile_, context.local_only_from, chunk_query, chunk_output, chunk_kv,
-                                           device_probabilities()});
+                                           device_probabilities(), g.head_interleaved});
                 if (!archived) {
                     if (device.attention.size() != count * qwidth) throw std::runtime_error("sparse prefill output shape");
                     std::copy(device.attention.begin(), device.attention.end(), output.data() + start * qwidth);

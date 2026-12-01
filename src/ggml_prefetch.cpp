@@ -87,7 +87,7 @@ public:
         context_.reset(ggml_init({ggml_tensor_overhead() + 1024, nullptr, true}));
         if (!context_) throw std::runtime_error("device cache metadata allocation");
         tensor_ = geometry.layout == KvLayout::interleaved ?
-            ggml_new_tensor_3d(context_.get(), GGML_TYPE_F16, geometry.dimension * 2, tokens, geometry.heads) :
+            ggml_new_tensor_3d(context_.get(), GGML_TYPE_F16, 2 * geometry.cache_width(), tokens, geometry.cache_heads()) :
             ggml_new_tensor_4d(context_.get(), GGML_TYPE_F16, geometry.dimension, tokens, geometry.heads, 2);
         ggml_set_name(tensor_, "solid_prefetch_device_slots");
 #ifdef SOLID_HAVE_SYCL
@@ -166,9 +166,9 @@ public:
         }
     }
     std::uint64_t upload(std::uint32_t slot, const KvBlock & block) override {
-        if (slot >= geometry_.heads * static_cast<std::uint64_t>(per_head_) || block.layout != geometry_.layout ||
+        if (slot >= geometry_.cache_heads() * static_cast<std::uint64_t>(per_head_) || block.layout != geometry_.layout ||
             block.dimension != geometry_.dimension || block.capacity != geometry_.block_tokens ||
-            block.storage_size() != static_cast<std::size_t>(geometry_.block_tokens) * 2 * geometry_.dimension) {
+            block.storage_size() != static_cast<std::size_t>(geometry_.block_tokens) * 2 * geometry_.cache_width()) {
             throw std::invalid_argument("device upload shape");
         }
         if (next_ == std::numeric_limits<std::uint64_t>::max()) throw std::overflow_error("copy ticket exhausted");
@@ -230,12 +230,12 @@ public:
         if (!batches_uploads() || blocks.empty()) throw std::logic_error("invalid CUDA KV upload batch");
         if (next_==UINT64_MAX) throw std::overflow_error("copy ticket exhausted");
         struct Range { std::size_t offset; std::uintptr_t source; std::size_t bytes; };
-        const auto bytes=static_cast<std::size_t>(geometry_.block_tokens)*2*geometry_.dimension*sizeof(Half);
+        const auto bytes=static_cast<std::size_t>(geometry_.block_tokens)*2*geometry_.cache_width()*sizeof(Half);
         std::vector<Range> ranges;
         ranges.reserve(blocks.size()*planes());
         for (const auto & copy : blocks) {
             const auto & block=*copy.block;
-            if (copy.slot>=static_cast<std::uint64_t>(geometry_.heads)*per_head_ || block.layout!=geometry_.layout ||
+            if (copy.slot>=static_cast<std::uint64_t>(geometry_.cache_heads())*per_head_ || block.layout!=geometry_.layout ||
                 block.dimension!=geometry_.dimension || block.capacity!=geometry_.block_tokens ||
                 block.storage_size()!=bytes/sizeof(Half)) throw std::invalid_argument("batched device upload shape");
             const auto * source=stage_host(copy.slot,0,block.storage(),bytes);
@@ -303,12 +303,12 @@ public:
     void clear_current() noexcept { current_source_=nullptr; }
     std::uint64_t upload_current(std::uint32_t slot,const KvBlock * block,const CurrentDeviceKv & current,std::uint32_t prefix) override {
         const auto row=static_cast<std::uint32_t>(current.position%geometry_.block_tokens);
-        const auto packed_row_bytes=static_cast<std::size_t>(2)*geometry_.dimension*sizeof(Half);
+        const auto packed_row_bytes=static_cast<std::size_t>(2*geometry_.cache_width())*sizeof(Half);
         const auto row_bytes=packed_row_bytes/planes();
         const auto version=row+(current.unarchived?0:1);
-        if (!current_source_ || current_source_->data!=current.kv.data || slot>=static_cast<std::uint64_t>(geometry_.heads)*per_head_ || prefix>row ||
+        if (!current_source_ || current_source_->data!=current.kv.data || slot>=static_cast<std::uint64_t>(geometry_.cache_heads())*per_head_ || prefix>row ||
             (version!=0 && !block) || (block && (block->layout!=geometry_.layout || block->dimension!=geometry_.dimension ||
-            block->capacity!=geometry_.block_tokens || block->storage_size()!=static_cast<std::size_t>(geometry_.block_tokens)*2*geometry_.dimension ||
+            block->capacity!=geometry_.block_tokens || block->storage_size()!=static_cast<std::size_t>(geometry_.block_tokens)*2*geometry_.cache_width() ||
             block->valid_tokens!=version || block->version!=version || block->first_position!=current.position-row))) {
             throw std::invalid_argument("current device transfer snapshot");
         }
@@ -475,11 +475,11 @@ public:
     // 把当前新 KV 从 GPU 下载到归档缓冲；reuse_attention 控制是否复用 attention 完成证明。
     void start_archive(const std::vector<std::uint32_t> & slots,std::uint64_t position,ggml_tensor * source=nullptr,bool reuse_attention=false,
                        std::uint32_t layer=UINT32_MAX) {
-        if (archive_pending_ || (!source && (slots.size()!=geometry_.heads || reuse_attention))) throw std::logic_error("invalid KV archive frontier");
+        if (archive_pending_ || (!source && (slots.size()!=geometry_.cache_heads() || reuse_attention))) throw std::logic_error("invalid KV archive frontier");
         auto * archive_backend=source?backend_:copy_backend_;
         auto * device=ggml_backend_get_device(archive_backend);
-        const auto row_bytes=static_cast<std::size_t>(2)*geometry_.dimension*sizeof(Half);
-        const auto bytes=row_bytes*geometry_.heads;
+        const auto row_bytes=static_cast<std::size_t>(2*geometry_.cache_width())*sizeof(Half);
+        const auto bytes=row_bytes*geometry_.cache_heads();
         if (source && (source->type!=GGML_TYPE_F16 || !ggml_is_contiguous(source) || ggml_nbytes(source)!=bytes))
             throw std::invalid_argument("KV archive requires a contiguous current FP16 row");
         allocate_archive_buffer(archive_backend);
@@ -564,12 +564,12 @@ public:
     std::shared_ptr<void> host_storage_owner() const override { return shared_?buffer_:staging_; }
     Half * host_slot_storage(std::uint32_t slot) const override {
         if (shared_) return shared_slot(slot);
-        if (!staging_ || slot>=static_cast<std::uint64_t>(geometry_.heads)*per_head_) throw std::out_of_range("pinned KV slot");
-        const auto elements=static_cast<std::size_t>(geometry_.block_tokens)*2*geometry_.dimension;
+        if (!staging_ || slot>=static_cast<std::uint64_t>(geometry_.cache_heads())*per_head_) throw std::out_of_range("pinned KV slot");
+        const auto elements=static_cast<std::size_t>(geometry_.block_tokens)*2*geometry_.cache_width();
         return static_cast<Half *>(ggml_backend_buffer_get_base(staging_.get()))+slot*elements;
     }
     Half * shared_slot(std::uint32_t slot) const {
-        if (!shared_ || slot>=static_cast<std::uint64_t>(geometry_.heads)*per_head_) throw std::out_of_range("shared KV slot");
+        if (!shared_ || slot>=static_cast<std::uint64_t>(geometry_.cache_heads())*per_head_) throw std::out_of_range("shared KV slot");
         const auto offset=(slot/per_head_)*tensor_->nb[2]+(slot%per_head_)*geometry_.block_tokens*tensor_->nb[1];
         return reinterpret_cast<Half *>(static_cast<unsigned char *>(tensor_->data)+offset);
     }
@@ -604,7 +604,7 @@ private:
         row.buffer=source.view_src?source.view_src->buffer:source.buffer;
         row.view_src=nullptr; row.view_offs=0; row.data=data; row.extra=nullptr;
         for (auto & input:row.src) input=nullptr;
-        row.ne[0]=2ll*geometry_.dimension/planes();
+        row.ne[0]=2*geometry_.cache_width()/planes();
         for (int i=1;i<GGML_MAX_DIMS;++i) row.ne[i]=1;
         row.nb[0]=sizeof(Half);
         for (int i=1;i<GGML_MAX_DIMS;++i) row.nb[i]=static_cast<std::size_t>(row.ne[0])*sizeof(Half);

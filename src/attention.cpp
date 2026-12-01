@@ -937,9 +937,11 @@ std::vector<float> streamed_attention(KvStore & store, std::uint32_t layer, std:
         std::vector<double> maxima(group, -std::numeric_limits<double>::infinity()), sums(group, 0);
         std::vector<double> weighted(static_cast<std::size_t>(group) * geometry.dimension, 0);
         std::vector<double> recent_logits(probabilities ? group * recent : 0, -std::numeric_limits<double>::infinity());
+        const auto physical_head = geometry.head_interleaved ? 0 : head;
+        const auto block_head = geometry.head_interleaved ? head : 0;
         const auto consume = [&](std::uint64_t p, std::uint32_t in_block) {
             if (p > position || in_block >= block.valid_tokens) throw std::invalid_argument("future or invalid attention position");
-            const auto * key = block.key(in_block);
+            const auto * key = block.key(in_block, block_head);
             if (rope && p >= first_recent) {
                 std::transform(key, key + geometry.dimension, rotated_key.begin(), from_half);
                 rope->rotate(rotated_key.data(), static_cast<std::uint32_t>(local - 1 - (position - p)));
@@ -957,7 +959,7 @@ std::vector<float> streamed_attention(KvStore & store, std::uint32_t layer, std:
                 const double old_scale = std::exp(maxima[q] - maximum);
                 const double weight = std::exp(score - maximum);
                 for (std::uint32_t d = 0; d < geometry.dimension; ++d) {
-                    const auto value = from_half(block.value(in_block)[d]);
+                    const auto value = from_half(block.value(in_block, block_head)[d]);
                     if (!std::isfinite(value)) throw std::runtime_error("non-finite attention value");
                     weighted[q * geometry.dimension + d] = weighted[q * geometry.dimension + d] * old_scale + weight * value;
                 }
@@ -974,12 +976,12 @@ std::vector<float> streamed_attention(KvStore & store, std::uint32_t layer, std:
                 first = false;
                 previous = p;
                 const auto id = p / geometry.block_tokens;
-                if (id != loaded) { store.read(layer, head, id, block); loaded = id; }
+                if (id != loaded) { store.read(layer, physical_head, id, block); loaded = id; }
                 consume(p, static_cast<std::uint32_t>(p % geometry.block_tokens));
             }
         } else {
             for (std::uint64_t id = 0; id <= position / geometry.block_tokens; ++id) {
-                store.read(layer, head, id, block);
+                store.read(layer, physical_head, id, block);
                 for (std::uint32_t i = 0; i < block.valid_tokens && block.first_position + i <= position; ++i) consume(block.first_position + i, i);
             }
         }

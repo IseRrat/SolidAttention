@@ -26,7 +26,7 @@ public:
     }
     void write(Copy & copy) {
         if (copy.done) return;
-        const auto width=static_cast<std::size_t>(2)*g.dimension;
+        const auto width=2*g.cache_width();
         auto & output=memory[copy.slot]; output.resize(g.block_tokens*width,0);
         if (!copy.current) output=copy.host->data;
         else {
@@ -142,9 +142,70 @@ void cross_layer() {
         "a different layer supplied the current block prefix");
     cache.finish(); host.finish();
 }
+void packed_heads(std::uint32_t heads) {
+    solid::KvGeometry g{1,heads,128,32,64,4096,solid::KvLayout::interleaved};
+    g.head_interleaved = true;
+    const auto width = 2 * g.heads * g.dimension;
+    const auto block_bytes = 32 * width * sizeof(solid::Half);
+    auto file = std::make_unique<File>();
+    const auto * backing = file.get();
+    auto reader = std::make_unique<Reader>(file.get(), 64);
+    const auto * observe = reader.get();
+    solid::FileKvStore store(g, std::move(file));
+    fill(store, 32);
+    for (std::uint32_t p = 0; p < 32; ++p) {
+        const auto expected = token(g, 0, p);
+        const auto * start = backing->bytes.data() + g.block_offset(0, 0, 0) + p * width * sizeof(solid::Half);
+        require(std::memcmp(start, expected.data(), width * sizeof(solid::Half)) == 0, "SSD KV is not token-major");
+    }
+    solid::Prefetcher host(store, {64,32,16,1,true}, 4, std::move(reader));
+    CurrentTransport transport(g);
+    solid::DeviceCache cache(host, g, 8, transport);
+    for (std::uint64_t p : {32, 33}) {
+        host.begin(0, p);
+        auto selection = all(g, p);
+        const auto leases = host.resolve_history(0, p, selection);
+        const auto kv = token(g, 0, p);
+        const solid::CurrentDeviceKv current{0,p,{kv.data(),kv.size(),solid::DeviceMemory::host_emulator},true};
+        const auto mask = cache.prepare(leases, selection, true, &current, false, 16);
+        for (const auto & lease : leases) host.unpin(lease);
+        cache.wait_transfers();
+        const auto history = cache.find({0,0,0,32});
+        const auto tail = cache.find({0,0,1,p-31});
+        require(history && tail, "packed block or tail missing in device bank");
+        const auto & first_block = transport.memory.at(history->slot);
+        require(std::memcmp(first_block.data(), backing->bytes.data() + g.block_offset(0, 0, 0), block_bytes) == 0,
+            "packed upload changed head or token order");
+        for (std::uint64_t t = 32; t <= p; ++t) {
+            const auto expected = token(g, 0, t);
+            const auto & actual = transport.memory.at(tail->slot);
+            require(std::equal(expected.begin(), expected.end(), actual.begin() + (t-32)*width),
+                "packed current row or its tail prefix changed");
+        }
+        for (std::uint32_t q = 0; q < 8; ++q) {
+            const auto row = tail->slot * g.block_tokens + p%g.block_tokens;
+            require(mask[q*cache.tokens_per_head() + row] == 0, "packed slot not shared by every query head");
+        }
+        require(cache.attention_complete(cache.attention_epoch()), "packed attention lease not released");
+        store.append_interleaved(0, p, kv);
+    }
+    require(observe->submitted.size() == 1 && observe->submitted.front().bytes == block_bytes,
+        "32 tokens must use one full SSD read across every KV head");
+    require(cache.stats().uploads == 3 && cache.stats().upload_bytes == block_bytes,
+        "32 tokens must use one full historical upload across every KV head");
+    std::vector<solid::Half> prefill_rows(3 * width);
+    store.read_head_rows(0, 31, 3, prefill_rows.data());
+    for (std::uint32_t p = 31; p < 34; ++p) {
+        const auto expected = token(g, 0, p);
+        require(std::equal(expected.begin(), expected.end(), prefill_rows.begin() + (p-31)*width),
+            "prefill packed read changed the KV order across the committed and dirty ranges");
+    }
+    cache.finish();
+    host.finish();
+}
 }
 int main() {
-    try { prefix_and_gap(); cold_and_failure(false); cold_and_failure(true); cross_layer();
+    try { prefix_and_gap(); cold_and_failure(false); cold_and_failure(true); cross_layer(); packed_heads(4); packed_heads(2);
         std::cout<<"current device rows, prefix generations, partial gaps and delayed copy ownership passed\n"; return 0; }
     catch (const std::exception & error) { std::cerr<<error.what()<<'\n'; return 1; }
 }

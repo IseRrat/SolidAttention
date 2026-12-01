@@ -10,13 +10,13 @@ namespace solid {
 DeviceCache::DeviceCache(Prefetcher & host, KvGeometry geometry, std::uint32_t query_heads, DeviceTransport & transport,
                          const std::filesystem::path & trace) :
     host_(host), geometry_(geometry), query_heads_(query_heads), transport_(transport),
-    slots_(geometry.heads, host.slots_per_head()+(transport.aliases_host_slots()?1:0)) {
+    slots_(geometry.cache_heads(), host.slots_per_head()+(transport.aliases_host_slots()?1:0)) {
     geometry.validate();
     if (!query_heads || query_heads % geometry.heads != 0) throw std::invalid_argument("invalid device cache geometry");
     (void) tokens_per_head();
     if (transport_.binds_host_slots()) {
         std::vector<Half *> addresses;
-        for (std::uint32_t head=0;head<geometry.heads;++head) for (std::uint32_t slot=0;slot<host.slots_per_head();++slot) {
+        for (std::uint32_t head=0;head<geometry.cache_heads();++head) for (std::uint32_t slot=0;slot<host.slots_per_head();++slot) {
             addresses.push_back(transport_.host_slot_storage(head*slots_.slots_per_head()+slot));
         }
         host_.bind_shared_blocks(addresses,transport_.host_storage_owner(),transport_.defer_prefetch_slots());
@@ -54,7 +54,7 @@ void DeviceCache::event(const char * name, const SlotLease & lease,const Current
            << ",\"slot\":" << lease.slot << ",\"generation\":" << lease.generation;
     if (current) {
         const auto row=current->position%geometry_.block_tokens;
-        const auto row_bytes=static_cast<std::uint64_t>(2)*geometry_.dimension*sizeof(Half);
+        const auto row_bytes=2*geometry_.cache_width()*sizeof(Half);
         trace_ << ",\"copy_kind\":\"current_device\",\"current_position\":" << current->position
                << ",\"retained_prefix_tokens\":" << retained << ",\"prefix_generation\":" << source_generation
                << ",\"row_bytes\":" << row_bytes << ",\"host_copy_bytes\":" << (row-retained)*row_bytes
@@ -398,7 +398,7 @@ SlotLease DeviceCache::upload_current(const BlockIdentity & identity,const std::
         if (previous) event("overwrite_available",*previous);
         ticket=transport_.upload_current(device->slot,block,current,retained);
         transfers_.push_back({ticket,{{host,*device}},{}});
-        const auto row_bytes=static_cast<std::uint64_t>(2)*geometry_.dimension*sizeof(Half);
+        const auto row_bytes=2*geometry_.cache_width()*sizeof(Half);
         ++stats_.uploads; ++stats_.current_device_rows; stats_.current_device_bytes+=row_bytes;
         if (transport_.shared_memory()) stats_.shared_host_copy_bytes+=(row-retained)*row_bytes;
         else stats_.upload_bytes+=(row-retained)*row_bytes;
@@ -540,13 +540,13 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
         const auto memory=transport_.current_memory();
         if (!memory || current->layer>=geometry_.layers || current->position>=geometry_.capacity_tokens) throw std::invalid_argument("current device KV backend or position");
         validate_device_kv(current->kv,*memory,geometry_.heads,geometry_.dimension,1);
-        current_hosts.resize(geometry_.heads);
+        current_hosts.resize(geometry_.cache_heads());
         const auto block=current->position/geometry_.block_tokens;
         const auto version=current->position%geometry_.block_tokens+(current->unarchived?0:1);
         std::set<std::pair<std::uint32_t,std::uint64_t>> unique;
         for (const auto & lease:host_leases) {
             const auto & id=lease.identity;
-            if (id.layer!=current->layer || id.head>=geometry_.heads || !id.version || id.version>geometry_.block_tokens ||
+            if (id.layer!=current->layer || id.head>=geometry_.cache_heads() || !id.version || id.version>geometry_.block_tokens ||
                 id.block>current->position/geometry_.block_tokens || !unique.emplace(id.head,id.block).second) {
                 throw std::invalid_argument("current device working set identities");
             }
@@ -555,7 +555,7 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
                 current_hosts[id.head]=lease;
             } else actual.push_back(id);
         }
-        for (std::uint32_t head=0;head<geometry_.heads;++head) {
+        for (std::uint32_t head=0;head<geometry_.cache_heads();++head) {
             if (selection[head].positions.empty() || selection[head].positions.back()!=current->position ||
                 (version && !current_hosts[head])) {
                 throw std::invalid_argument("current device KV is absent from the formal working set");
@@ -577,7 +577,7 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
     } else wait_transfers();
     const auto historical_count=actual.size();
     std::vector<BlockIdentity> current_ids;
-    if (current) for (std::uint32_t h=0;h<geometry_.heads;++h) {
+    if (current) for (std::uint32_t h=0;h<geometry_.cache_heads();++h) {
         const BlockIdentity id{current->layer,h,current->position/geometry_.block_tokens,current->position%geometry_.block_tokens+1};
         current_ids.push_back(id);
         if (slots_.find(id)) actual.push_back(id);
@@ -621,7 +621,7 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
         auto found = used.end();
         std::uint32_t global_rank = 0;
         for (const auto position : selection[head].positions) {
-            const auto key = std::make_pair(head, position / geometry_.block_tokens);
+            const auto key = std::make_pair(geometry_.head_interleaved ? 0u : head, position / geometry_.block_tokens);
             if (found == used.end() || block_key(*found) != key) {
                 found = std::lower_bound(used.begin(), used.end(), key,
                     [&](const SlotLease & lease, const auto & wanted) { return block_key(lease) < wanted; });
@@ -672,7 +672,7 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
 }
 std::vector<std::uint32_t> DeviceCache::current_slots(CurrentBlock current) const {
     std::vector<std::uint32_t> result;
-    for (std::uint32_t head=0;head<geometry_.heads;++head) {
+    for (std::uint32_t head=0;head<geometry_.cache_heads();++head) {
         const BlockIdentity id{current.layer, head, current.position/geometry_.block_tokens, current.position%geometry_.block_tokens+1};
         const auto found=std::find_if(attention_.begin(),attention_.end(),[&](const auto & lease) { return lease.identity==id; });
         if (found==attention_.end()) throw std::logic_error("KV archive requested without an attention lease");

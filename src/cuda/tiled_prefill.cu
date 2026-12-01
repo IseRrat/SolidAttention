@@ -725,12 +725,21 @@ public:
         DeviceScope scope(device_);
         try {
             if (!direct) checked(cudaMemcpyAsync(query_, frame.query.data(), q_bytes, cudaMemcpyHostToDevice, stream_), "upload sparse prefill queries");
-            if (history) checked(cudaMemcpy2DAsync(kv_, valid * row_bytes, frame.kv.data(), valid * row_bytes,
-                history * row_bytes, g_.heads, cudaMemcpyHostToDevice, stream_), "upload sparse prefill historical KV");
+            if (history) {
+                if (frame.head_interleaved) {
+                    checked(cudaMemcpyAsync(kv_, frame.kv.data(), kv_bytes, cudaMemcpyHostToDevice, stream_),
+                        "upload token-major sparse prefill historical KV");
+                } else {
+                    checked(cudaMemcpy2DAsync(kv_, valid * row_bytes, frame.kv.data(), valid * row_bytes,
+                        history * row_bytes, g_.heads, cudaMemcpyHostToDevice, stream_), "upload sparse prefill historical KV");
+                }
+            }
             checked(cudaMemcpyAsync(key_positions_, frame.positions.data(), tokens * sizeof(std::uint64_t),
                 cudaMemcpyHostToDevice, stream_), "upload sparse prefill positions");
             checked(cudaMemsetAsync(error_device_, 0, sizeof(int), stream_), "clear sparse prefill status");
-            pack_gemm_kv(kv_, valid, 2 * g_.dimension, 2 * tokens * g_.dimension, frame.device_kv.data, history);
+            const auto head_width = 2 * g_.dimension;
+            pack_gemm_kv(kv_, valid, frame.head_interleaved ? 2 * g_.cache_width() : head_width,
+                frame.head_interleaved ? head_width : tokens * head_width, frame.device_kv.data, history);
             if (!local_prepared_) {
                 copy_sparse_local_rows<<<grid(static_cast<std::uint64_t>(valid - local_begin) * g_.heads * g_.dimension), 256, 0, stream_>>>(
                     packed_kv_, local_keys_, valid, local_begin, valid - local_begin, g_.heads, g_.dimension);

@@ -27,7 +27,7 @@ struct SparsePrefillFrame {
     const RelativeRope & rope;
     const std::vector<std::uint64_t> & positions;
     const std::vector<float> & query;
-    // [KV head, selected position, K/V, D].
+    // [KV head, selected position, K/V, D], or token-major when head_interleaved.
     const std::vector<Half> & kv;
     // The local union can include rows that age out before the last query.
     std::size_t local_only_from = static_cast<std::size_t>(-1);
@@ -35,6 +35,7 @@ struct SparsePrefillFrame {
     DeviceOutput device_output;
     DeviceKvBatch device_kv;
     bool keep_scores_on_device = false;
+    bool head_interleaved = false;
 };
 struct SparsePrefillOutput {
     std::vector<float> attention;
