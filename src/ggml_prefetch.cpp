@@ -655,7 +655,8 @@ std::vector<TaskSpec> layer_task_specs(ScheduleMode mode,bool archive,bool singl
         {"kv_projection_to_host",TaskResource::gpu,serial?std::vector<std::uint32_t>{}:std::vector<std::uint32_t>{select_task},1},
         {"kv_d2h_ready",TaskResource::d2h,{kv_projection},1},
         {"miss_read_and_reconcile",TaskResource::ssd,{select_task},1},
-        {"history_h2d",TaskResource::h2d,serial?std::vector<std::uint32_t>{miss_read}:std::vector<std::uint32_t>{select_task},1},
+        {"history_h2d",TaskResource::h2d,
+            serial || mode==ScheduleMode::sync_reuse?std::vector<std::uint32_t>{miss_read}:std::vector<std::uint32_t>{select_task},1},
         {serial?"append_and_selection":"append_current_kv",TaskResource::host,
             serial?std::vector<std::uint32_t>{kv_d2h}:std::vector<std::uint32_t>{kv_d2h,select_task},1},
         {"current_h2d",TaskResource::h2d,{append},1},
@@ -1182,22 +1183,31 @@ void GgmlPrefetch::select_impl(std::uint32_t layer, std::uint64_t position, cons
         // 下一层预测会切换活动帧；当前选择历史必须在切换前落盘。
         if (work->deferred_archive) host.remember_selection(work->layer,work->position,work->selection);
         bool copying=false;
+        const bool serial_load=impl_->mode==ScheduleMode::sync_reuse;
+        const auto begin_copy=[&] {
+            // serial_load 的回调只会在所有正式读完成后触发，和 DAG 的新增边一致。
+            if (!copying) {
+                if (serial_load) work->dag.complete(miss_read,impl_->trace.now(),"all_formal_reads_complete");
+                work->dag.start(history_h2d,impl_->trace.now());
+                copying=true;
+            }
+        };
         auto leases = host.resolve_history(work->layer, work->position, work->selection,
             [&](const std::vector<BlockIdentity> & plan) { impl_->device.begin_stage(plan,
                 work->direct?std::optional<CurrentBlock>{CurrentBlock{work->layer,work->position}}:std::optional<CurrentBlock>{}); },
             impl_->per_completion_uploads ? Prefetcher::ReadyBlock{[&](const SlotLease & lease) {
-                if (!copying) { work->dag.start(history_h2d,impl_->trace.now()); copying=true; }
+                begin_copy();
                 impl_->device.stage_ready_completion(lease,work->blocks);
             }} : Prefetcher::ReadyBlock{},[&](const std::vector<BlockWork> & plan) {
                 work->blocks=std::make_shared<BlockStage>(plan,&impl_->block_trace,impl_->sequence,work->layer,work->position,impl_->mode);
                 return work->blocks;
             }, work->deferred_archive,impl_->per_completion_uploads ? Prefetcher::ReadyBatch{} : Prefetcher::ReadyBatch{[&](const std::vector<SlotLease> & ready) {
-                if (!copying) { work->dag.start(history_h2d,impl_->trace.now()); copying=true; }
+                begin_copy();
                 impl_->device.stage_ready_batch(ready,work->blocks);
-            }}, admit_before_stage,impl_->per_completion_uploads);
+            }}, admit_before_stage,impl_->per_completion_uploads,serial_load);
         if (work->deferred_archive) work->history = std::move(leases);
         else for (const auto & lease : leases) host.unpin(lease);
-        work->dag.complete(miss_read, impl_->trace.now());
+        if (!serial_load || !copying) work->dag.complete(miss_read, impl_->trace.now());
         impl_->finish_prediction(work->layer,work->position);
         impl_->schedule_->fence({work->frame.block_reads_ready},
             impl_->trace.now(),"block_reads_reconciled");

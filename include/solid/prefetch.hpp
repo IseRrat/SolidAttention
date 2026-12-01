@@ -78,7 +78,8 @@ public:
     // 核对正式历史选块；每批读完后通过 ready/batch 回调交给上传方。
     std::vector<SlotLease> resolve_history(std::uint32_t layer, std::uint64_t position, const std::vector<HeadSelection> & actual,
                                          const StagePlan & plan = {}, const ReadyBlock & ready = {}, const StageFactory & factory = {},
-                                         bool keep_tail = false, const ReadyBatch & batch = {}, bool admit_before_stage = false, bool per_completion = false);
+                                         bool keep_tail = false, const ReadyBatch & batch = {}, bool admit_before_stage = false, bool per_completion = false,
+                                         bool serial_load = false);
     // 保存本次真实选择，作为以后该层预取的依据。
     void remember_selection(std::uint32_t layer, std::uint64_t position, const std::vector<HeadSelection> & actual);
     // 收取 SSD 完成回执并推进队列；wait 决定没有结果时是否等待。
@@ -166,6 +167,7 @@ private:
     std::vector<SlotLease> resolve_impl(std::uint32_t layer, std::uint64_t position,
                                        const std::vector<HeadSelection> & actual, bool historical, bool keep_tail,
                                        const StagePlan & plan = {}, const ReadyBlock & ready = {}, const StageFactory & factory = {},
-                                       const ReadyBatch & batch = {}, bool admit_before_stage = false, bool per_completion = false);
+                                       const ReadyBatch & batch = {}, bool admit_before_stage = false, bool per_completion = false,
+                                       bool serial_load = false);
 };
 } // namespace solid

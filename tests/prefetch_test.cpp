@@ -599,6 +599,35 @@ void finish_prefetch_streams_tail() {
         cache.finish();host.finish();
     }
 }
+// 串行 Load 必须等最后一块 SSD 回执；同时覆盖 K/V 分开读和逐块回调。
+void serial_load_barrier() {
+    for (const auto layout:{solid::KvLayout::interleaved,solid::KvLayout::separate})
+    for (const bool individual:{false,true}) {
+        const solid::KvGeometry g{1,2,2,1,16,64,layout};
+        auto file=std::make_unique<File>();auto reader=std::make_unique<Reader>(file.get(),2);
+        auto * observe=reader.get();reader->reverse=false;
+        solid::FileKvStore store(g,std::move(file),32);fill(store,8);
+        solid::Prefetcher host(store,{8,1,1,1},8,std::move(reader),{},false);
+        host.begin(0,8);
+        const std::vector<solid::HeadSelection> actual(2,solid::HeadSelection{{0,1,2,4,5,6,7,8},{}});
+        std::size_t delivered=0;
+        const auto accept=[&](const solid::SlotLease & lease) {
+            require(!host.pending_reads(),"serial Load uploaded before the final SSD completion");
+            solid::KvBlock expected;store.read(0,lease.identity.head,lease.identity.block,expected);
+            const auto & block=host.block(lease);
+            require(std::equal(expected.data.begin(),expected.data.end(),block.storage()),"serial Load changed KV payload");
+            ++delivered;
+        };
+        observe->before_wait=[&] { require(delivered==0,"serial Load started H2D while another SSD read remained"); };
+        const auto leases=host.resolve_history(0,8,actual,{},individual?solid::Prefetcher::ReadyBlock{accept}:solid::Prefetcher::ReadyBlock{},
+            {},false,individual?solid::Prefetcher::ReadyBatch{}:solid::Prefetcher::ReadyBatch{[&](const auto & batch) {
+                for (const auto & lease:batch) accept(lease);
+            }},false,individual,true);
+        require(delivered==leases.size() && delivered>1,"serial Load lost ready blocks");
+        for (const auto & lease:leases) host.unpin(lease);
+        observe->before_wait={};host.finish();
+    }
+}
 int main() {
     try {
         slots(); prefix(); wrong_predictions(); read_error(solid::KvLayout::interleaved);
@@ -606,7 +635,7 @@ int main() {
         for (const auto layout:{solid::KvLayout::separate,solid::KvLayout::interleaved}) for (const auto capacity:{1u,64u}) selected_first(layout,capacity);
         streaming(false); streaming(true);
         for (const auto layout:{solid::KvLayout::separate,solid::KvLayout::interleaved}) { completion_delivery(layout,false); completion_delivery(layout,true); }
-        late_prediction_hit_remains_prefetch(); finish_prefetch_streams_tail();
+        late_prediction_hit_remains_prefetch(); finish_prefetch_streams_tail(); serial_load_barrier();
         shared_prediction_admission(3); shared_prediction_admission(4);
         std::cout << "prefetch, correction, cancellation races, versions, host/device leases and stable slots passed\n";
         return 0;

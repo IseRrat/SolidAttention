@@ -472,14 +472,14 @@ std::vector<SlotLease> Prefetcher::resolve(std::uint32_t layer, std::uint64_t po
 }
 std::vector<SlotLease> Prefetcher::resolve_history(std::uint32_t layer, std::uint64_t position, const std::vector<HeadSelection> & actual,
                                                 const StagePlan & plan, const ReadyBlock & ready, const StageFactory & factory,
-                                                bool keep_tail, const ReadyBatch & batch, bool admit_before_stage, bool per_completion) {
-    return resolve_impl(layer, position, actual, true, keep_tail, plan, ready, factory, batch, admit_before_stage, per_completion);
+                                                bool keep_tail, const ReadyBatch & batch, bool admit_before_stage, bool per_completion, bool serial_load) {
+    return resolve_impl(layer, position, actual, true, keep_tail, plan, ready, factory, batch, admit_before_stage, per_completion, serial_load);
 }
 // 把正式需求和预测结果对齐：保留命中、处理版本变化、补读缺失并通知上传方。
 std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64_t position,
                                             const std::vector<HeadSelection> & actual, bool historical, bool keep_tail,
                                             const StagePlan & plan, const ReadyBlock & ready,const StageFactory & factory,
-                                            const ReadyBatch & batch, bool admit_before_stage, bool per_completion) {
+                                            const ReadyBatch & batch, bool admit_before_stage, bool per_completion, bool serial_load) {
     check();
     const auto & g = store_.geometry();
     if (per_completion && (!ready || batch)) throw std::invalid_argument("per-completion resolve requires an individual ready callback");
@@ -665,6 +665,10 @@ std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64
         }
         result.push_back(*lease);
     }
+    // 此分支的 Load 是整批依赖：所有正式 KV 读好后，才向上传方交付任何块。
+    // 不调用 ReadyBlock，因此即使 reader 一次返回多笔回执，也不会提前启动 H2D。
+    if (serial_load) for (const auto & lease:result)
+        while (slots_.entry(lease.slot).state==SlotState::loading) poll(true);
     std::vector<bool> delivered(result.size(),false);
     std::map<BlockIdentity,std::size_t> result_indices;
     if (stage || per_completion) for (std::size_t i=0;i<result.size();++i) result_indices.emplace(result[i].identity,i);
