@@ -599,6 +599,42 @@ void finish_prefetch_streams_tail() {
         cache.finish();host.finish();
     }
 }
+// 取消回执可以先于原读完成；正式补读仍不得覆盖其目的地址。
+void cancel_prediction_at_selection() {
+    for (const auto layout:{solid::KvLayout::interleaved,solid::KvLayout::separate})
+    for (const auto capacity:{1u,64u}) {
+        const solid::KvGeometry g{1,2,2,1,16,64,layout};
+        auto file=std::make_unique<File>();auto reader=std::make_unique<Reader>(file.get(),capacity);
+        auto * observe=reader.get();reader->reverse=false;
+        solid::FileKvStore store(g,std::move(file),32);fill(store,8);
+        solid::Prefetcher host(store,{8,1,1,1},8,std::move(reader));
+        Transport transport;transport.batch_uploads=true;
+        solid::DeviceCache cache(host,g,2,transport);host.begin(0,8);
+        const auto segments=layout==solid::KvLayout::interleaved?1u:2u;
+        for (unsigned i=0;i<segments;++i) host.poll(true);
+        const auto ready=host.ready();
+        require(!ready.empty() && host.pending_predictions(),"cancellation needs ready and unfinished predictions");
+        const auto completed=observe->stats().completed_reads;
+        const auto submitted=observe->submitted.size();
+        host.cancel_prefetch_reads();
+        require(observe->stats().completed_reads==completed && observe->submitted.size()==submitted,
+                "cancelling predictions waited or submitted new predictions");
+        require(observe->stats().cancel_requests>0 && !host.pending_predictions(),"unfinished predictions survived selection");
+        for (const auto & lease:ready) require(host.find(lease.identity)==lease,"cancellation discarded a completed prediction");
+        cache.prefetch_ready();
+        const std::vector<solid::HeadSelection> actual(2,solid::HeadSelection{{0,1,2,4,5,6,7,8},{}});
+        const auto leases=host.resolve_history(0,8,actual,[&](const auto & ids) {cache.begin_stage(ids);},
+            {},{},false,[&](const auto & batch) {cache.stage_ready_batch(batch,{});},true);
+        cache.wait_transfers();
+        for (const auto & lease:leases) {
+            solid::KvBlock expected;store.read(0,lease.identity.head,lease.identity.block,expected);
+            const auto device=cache.find(lease.identity);
+            require(device && transport.memory.at(device->slot)==expected.data,"cancel/reload changed KV payload");
+            host.unpin(lease);
+        }
+        cache.finish();host.finish();
+    }
+}
 int main() {
     try {
         slots(); prefix(); wrong_predictions(); read_error(solid::KvLayout::interleaved);
@@ -606,7 +642,7 @@ int main() {
         for (const auto layout:{solid::KvLayout::separate,solid::KvLayout::interleaved}) for (const auto capacity:{1u,64u}) selected_first(layout,capacity);
         streaming(false); streaming(true);
         for (const auto layout:{solid::KvLayout::separate,solid::KvLayout::interleaved}) { completion_delivery(layout,false); completion_delivery(layout,true); }
-        late_prediction_hit_remains_prefetch(); finish_prefetch_streams_tail();
+        late_prediction_hit_remains_prefetch(); finish_prefetch_streams_tail(); cancel_prediction_at_selection();
         shared_prediction_admission(3); shared_prediction_admission(4);
         std::cout << "prefetch, correction, cancellation races, versions, host/device leases and stable slots passed\n";
         return 0;

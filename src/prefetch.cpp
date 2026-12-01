@@ -387,6 +387,23 @@ void Prefetcher::wait_reads() {
     check();
     while (pending_reads()) poll(true);
 }
+void Prefetcher::cancel_prefetch_reads() {
+    check();
+    if (!layer_) return;
+    trace::Range cancel("Cancel unfinished SSD prefetch",*layer_,position_);
+    // 先撤销未入队的预测，避免回收槽位时 pump 再发出旧预测。
+    predictions_.clear();
+    for (std::uint32_t i=0;i<slots_.size();++i) {
+        const auto & slot=slots_.entry(i);
+        if (slot.state==SlotState::loading && slot.identity.layer==*layer_)
+            retire(slots_.lease(i),false);
+    }
+    // 只有完整读好的块仍算预测命中；被取消后重新补读的块属于 Load。
+    prediction_plan_.erase(std::remove_if(prediction_plan_.begin(),prediction_plan_.end(),
+        [&](const BlockIdentity & id) { return !slots_.find(id); }),prediction_plan_.end());
+    // 这里只提交取消，不排空回执。原读请求真正结束前，retiring 槽位仍不可复用。
+    reader_->flush();
+}
 bool Prefetcher::pending_predictions() const {
     if (!predictions_.empty()) return true;
     for (const auto & job:queued_) if (job.predicted) return true;

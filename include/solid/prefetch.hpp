@@ -85,6 +85,8 @@ public:
     void poll(bool wait = false, const ReadyBlock & ready = {}, std::size_t max_completions = 0);
     // Naive 的批次边界：本批预测读请求全部完成后，调用方才开始上传。
     void wait_reads();
+    // 选块已确定：撤销尚未读完的预测，保留完整的已就绪块；不等待取消回执。
+    void cancel_prefetch_reads();
     const KvBlock & block(const SlotLease & lease) const;
     void pin(const SlotLease & lease) { slots_.pin(lease); }
     void unpin(const SlotLease & lease) { slots_.unpin(lease); }
