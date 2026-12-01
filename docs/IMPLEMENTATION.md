@@ -26,7 +26,7 @@
 
 4. **SSD 块存储**
 
-   SolidAttention 以 layer、KV head、交织物理块定位。两个 SSD 基线分别为每个 layer、KV head 保存连续 K 平面和 V 平面，文件头记录该布局。支持按行区间读取以及已提交数据和待写尾部的合并。纯卸载可用每个 head 两笔逻辑读取回已提交历史，稀疏卸载可以合并相邻命中行。交织布局沿用块版本和按块请求。
+   SolidAttention 的多头交织块按层和 token 区间定位。块内每个 token 按 `K0 V0 K1 V1 …` 排列。两个 SSD 基线沿用 llama.cpp 启用 FlashAttention 时的 K/V 分离布局，每层各有一张 K 平面和 V 平面，每行包含该 token 的所有 KV 头。连续 token 区间各读一笔 K 和 V，未落盘的尾部从写缓冲补齐。
 
    [kv_store.hpp](../include/solid/kv_store.hpp)、[kv_store.cpp](../src/kv_store.cpp)。
 

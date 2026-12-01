@@ -290,11 +290,12 @@ std::uint64_t KvGeometry::slot_bytes() const {
         align_up(product(product(2, plane_bytes()), head_interleaved ? heads : 1), alignment);
 }
 std::uint64_t KvGeometry::value_offset() const {
-    return align_up(contiguous_planes ? product(product(file_capacity(), dimension), sizeof(Half)) : plane_bytes(), alignment);
+    return align_up(contiguous_planes ? product(product(file_capacity(), token_width()), sizeof(Half)) : plane_bytes(), alignment);
 }
 std::uint64_t KvGeometry::file_bytes() const {
-    const auto head_bytes = contiguous_planes ? product(2, value_offset()) : product(file_blocks_per_head(), slot_bytes());
-    const auto data = product(product(layers, cache_heads()), head_bytes);
+    const auto layer_bytes = contiguous_planes ? product(2, value_offset()) :
+        product(product(cache_heads(), file_blocks_per_head()), slot_bytes());
+    const auto data = product(layers, layer_bytes);
     if (data > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - header_bytes) {
         throw std::overflow_error("KV file size overflow");
     }
@@ -307,8 +308,8 @@ std::uint64_t KvGeometry::block_offset(std::uint32_t layer, std::uint32_t head, 
         return header_bytes + product(static_cast<std::uint64_t>(layer) * file_blocks_per_head() + block, slot_bytes());
     }
     if (contiguous_planes) {
-        return header_bytes + product(static_cast<std::uint64_t>(layer) * heads + head, 2 * value_offset()) +
-            product(block, plane_bytes());
+        return header_bytes + product(layer, 2 * value_offset()) +
+            product(product(block, block_tokens), token_width() * sizeof(Half)) + product(head, dimension * sizeof(Half));
     }
     const auto index = (static_cast<std::uint64_t>(layer) * heads + head) * file_blocks_per_head() + block;
     return header_bytes + product(index, slot_bytes());
@@ -446,7 +447,7 @@ FileKvStore::FileKvStore(KvGeometry geometry, std::unique_ptr<RandomAccessFile> 
     std::memcpy(header.data(), "SOLIDKV1", 8);
     const std::uint64_t fields[] = {1, header_bytes, geometry.layers, geometry.heads, geometry.dimension,
         geometry.block_tokens, geometry.file_capacity(), geometry.alignment, static_cast<std::uint32_t>(geometry.layout),
-        sizeof(Half), geometry.contiguous_planes, geometry.head_interleaved};
+        sizeof(Half), geometry.contiguous_planes, geometry.head_interleaved, geometry.contiguous_planes};
     for (std::size_t i = 0; i < std::size(fields); ++i) put_u64(header.data() + 8 + i * 8, fields[i]);
     write_exact(header.data(), header.size(), 0);
     stats_ = {};
@@ -515,11 +516,28 @@ std::vector<KvWriteSegment> FileKvStore::begin_write(std::uint32_t layer) {
     if (!geometry_.head_interleaved) scratch_.resize(pending.values.size());
     std::vector<KvWriteSegment> segments;
     auto * packed = scratch_.data();
+    if (geometry_.contiguous_planes) {
+        const auto width = geometry_.token_width();
+        const auto elements = count * width;
+        for (std::size_t row = 0; row < count; ++row) {
+            for (std::uint32_t head = 0; head < geometry_.heads; ++head) {
+                const auto source = row * token_elements_ + head * 2 * dimension;
+                const auto target = row * width + head * dimension;
+                std::copy_n(pending.values.data() + source, dimension, packed + target);
+                std::copy_n(pending.values.data() + source + dimension, dimension, packed + elements + target);
+            }
+        }
+        const auto offset = geometry_.block_offset(layer, 0, pending.first / geometry_.block_tokens) +
+            (pending.first % geometry_.block_tokens) * width * sizeof(Half);
+        const auto bytes = elements * sizeof(Half);
+        segments = {{offset, packed, bytes}, {offset + geometry_.value_offset(), packed + elements, bytes}};
+        writing_layer_ = layer;
+        return segments;
+    }
     for (std::size_t first = 0; first < count;) {
         const auto position = pending.first + first;
         const auto in_block = position % geometry_.block_tokens;
-        const auto take = geometry_.contiguous_planes ? count - first :
-            std::min<std::size_t>(count - first, geometry_.block_tokens - in_block);
+        const auto take = std::min<std::size_t>(count - first, geometry_.block_tokens - in_block);
         if (geometry_.head_interleaved) {
             // pending 已经是 [token][head][K,V]，直接写回，不做逐头重新拼装。
             segments.push_back({geometry_.block_offset(layer, 0, position / geometry_.block_tokens) +
@@ -564,6 +582,12 @@ void FileKvStore::complete_write(std::uint32_t layer, bool success) {
     pending.first = committed_[layer];
 }
 void FileKvStore::read(std::uint32_t layer, std::uint32_t head, std::uint64_t block, KvBlock & result) {
+    if (geometry_.contiguous_planes) {
+        prepare_block(layer, head, block, length(layer), result);
+        std::vector<Half> scratch;
+        read_rows(layer, head, result.first_position, result.valid_tokens, result.key(0), result.value(0), scratch);
+        return;
+    }
     const auto segments = plan_read(layer, head, block, result);
     for (const auto & segment : segments) {
         read_exact(reinterpret_cast<unsigned char *>(result.storage()) + segment.buffer_offset, segment.bytes, segment.file_offset);
@@ -572,45 +596,41 @@ void FileKvStore::read(std::uint32_t layer, std::uint32_t head, std::uint64_t bl
 void FileKvStore::read_rows(std::uint32_t layer, std::uint32_t head, std::uint64_t first, std::uint32_t count,
                             Half * keys, Half * values, std::vector<Half> & scratch) {
     const auto & g = geometry_;
+    if (g.contiguous_planes) {
+        if (!keys || head >= g.heads) throw std::invalid_argument("invalid KV head row destination");
+        const auto elements = count * g.token_width();
+        if (!elements) return;
+        scratch.resize(2 * elements);
+        read_separate_rows(layer, {{first, count, scratch.data(), scratch.data() + elements}}, nullptr, 2);
+        for (std::size_t row = 0; row < count; ++row) {
+            const auto source = row * g.token_width() + head * g.dimension;
+            const auto target = row * g.dimension;
+            std::copy_n(scratch.data() + source, g.dimension, keys + (values ? target : 2 * target));
+            std::copy_n(scratch.data() + elements + source, g.dimension,
+                values ? values + target : keys + 2 * target + g.dimension);
+        }
+        return;
+    }
     const bool packed = g.layout == KvLayout::interleaved && !g.head_interleaved && g.slot_bytes() == 2 * g.plane_bytes() && !values;
-    if (!g.contiguous_planes && !packed) {
+    if (!packed) {
         KvStore::read_rows(layer, head, first, count, keys, values, scratch);
         return;
     }
     const auto size = length(layer);
     if (!keys || head >= g.heads || first > size || count > size - first) throw std::invalid_argument("KV row range");
-    if (!count) return;
     const auto committed = committed_[layer] > first ? std::min<std::uint64_t>(count, committed_[layer] - first) : 0;
     if (committed) {
         const auto offset = g.block_offset(layer, head, first / g.block_tokens) +
-            (first % g.block_tokens) * g.dimension * sizeof(Half) * (packed ? 2 : 1);
-        const auto elements = static_cast<std::size_t>(committed) * g.dimension;
-        const auto bytes = elements * sizeof(Half);
-        if (packed) read_exact(keys, 2 * bytes, offset);
-        else if (values) {
-            read_exact(keys, bytes, offset);
-            read_exact(values, bytes, offset + g.value_offset());
-        } else {
-            scratch.resize(2 * elements);
-            read_exact(scratch.data(), bytes, offset);
-            read_exact(scratch.data() + elements, bytes, offset + g.value_offset());
-            for (std::size_t i = 0; i < committed; ++i) {
-                std::copy_n(scratch.data() + i * g.dimension, g.dimension, keys + i * 2 * g.dimension);
-                std::copy_n(scratch.data() + elements + i * g.dimension, g.dimension, keys + (i * 2 + 1) * g.dimension);
-            }
-        }
+            (first % g.block_tokens) * 2 * g.dimension * sizeof(Half);
+        read_exact(keys, 2 * committed * g.dimension * sizeof(Half), offset);
     }
     const auto & pending = pending_[layer];
     for (auto i = committed; i < count; ++i) {
         const auto source = (first + i - pending.first) * token_elements_ + head * 2 * g.dimension;
-        if (source + 2 * g.dimension > pending.values.size()) throw std::logic_error("KV dirty range mismatch");
-        const auto offset = static_cast<std::size_t>(i) * g.dimension;
-        if (values) {
-            std::copy_n(pending.values.data() + source, g.dimension, keys + offset);
-            std::copy_n(pending.values.data() + source + g.dimension, g.dimension, values + offset);
-        } else std::copy_n(pending.values.data() + source, 2 * g.dimension, keys + 2 * offset);
+        std::copy_n(pending.values.data() + source, 2 * g.dimension, keys + i * 2 * g.dimension);
     }
 }
+
 void FileKvStore::read_head_rows(std::uint32_t layer, std::uint64_t first, std::uint32_t count, Half * destination) {
     const auto & g=geometry_;
     const auto size=length(layer);
@@ -631,37 +651,18 @@ void FileKvStore::read_head_rows(std::uint32_t layer, std::uint64_t first, std::
             (count-committed)*token_elements_,destination+committed*token_elements_);
     }
 }
-void FileKvStore::read_dense_layer(std::uint32_t layer, std::uint32_t count, std::uint32_t slots, Half * destination,
-                                    AsyncReader * reader) {
-    check_ready();
-    const auto & g = geometry_;
-    if (!g.contiguous_planes || !destination || count > slots || count != length(layer)) {
-        throw std::invalid_argument("invalid dense KV layer read");
-    }
-    const auto stride = static_cast<std::size_t>(slots) * g.dimension;
-    const auto plane = stride * g.heads;
-    std::vector<KvRowRange> ranges;
-    ranges.reserve(g.heads);
-    for (std::uint32_t head = 0; head < g.heads; ++head) {
-        ranges.push_back({head, 0, count, destination + head * stride, destination + plane + head * stride});
-    }
-    read_separate_rows(layer, ranges, reader, 2 * static_cast<std::size_t>(g.heads));
-}
 void FileKvStore::read_separate_rows(std::uint32_t layer, const std::vector<KvRowRange> & ranges, AsyncReader * reader,
                                      std::size_t depth) {
     if (ranges.empty()) return;
     const auto & g = geometry_;
     const auto size = length(layer);
     if (!g.contiguous_planes || !depth) throw std::invalid_argument("invalid separate KV read batch");
-    if (!reader || native_handle() < 0) {
-        std::vector<Half> scratch;
-        for (const auto & range : ranges) read_rows(layer, range.head, range.first, range.count, range.keys, range.values, scratch);
-        return;
-    }
+    const bool asynchronous = reader && native_handle() >= 0;
     const auto committed = committed_[layer];
+    const auto width = g.token_width();
 
     std::vector<KvReadRequest> requests;
-    requests.reserve(depth);
+    if (asynchronous) requests.reserve(depth);
     const auto finish_batch = [&] {
         if (requests.empty()) return;
         for (std::size_t i = 0; i < requests.size(); ++i) {
@@ -682,25 +683,32 @@ void FileKvStore::read_separate_rows(std::uint32_t layer, const std::vector<KvRo
         requests.clear();
     };
     try {
+        const auto read = [&](Half * destination, std::size_t bytes, std::uint64_t offset) {
+            if (asynchronous) {
+                requests.push_back(prepare_read(destination, bytes, offset));
+                if (requests.size() == depth) finish_batch();
+            } else read_exact(destination, bytes, offset);
+        };
         for (const auto & range : ranges) {
-            const auto [head, first, count, keys, values] = range;
-            if (!keys || !values || head >= g.heads || first > size || count > size - first) throw std::invalid_argument("KV row range");
+            const auto [first, count, keys, values] = range;
+            if (!keys || !values || first > size || count > size - first) throw std::invalid_argument("invalid KV row range");
             const auto disk = committed > first ? std::min<std::uint64_t>(count, committed - first) : 0;
             if (disk) {
-                const auto offset = g.block_offset(layer, head, first / g.block_tokens) +
-                    (first % g.block_tokens) * g.dimension * sizeof(Half);
-                const auto bytes = disk * g.dimension * sizeof(Half);
-                requests.push_back(prepare_read(keys, bytes, offset));
-                if (requests.size() == depth) finish_batch();
-                requests.push_back(prepare_read(values, bytes, offset + g.value_offset()));
-                if (requests.size() == depth) finish_batch();
+                const auto offset = g.block_offset(layer, 0, first / g.block_tokens) +
+                    (first % g.block_tokens) * width * sizeof(Half);
+                const auto bytes = disk * width * sizeof(Half);
+                read(keys, bytes, offset);
+                read(values, bytes, offset + g.value_offset());
             }
             const auto & pending = pending_[layer];
             for (auto i = disk; i < count; ++i) {
-                const auto source = (first + i - pending.first) * token_elements_ + head * 2 * g.dimension;
-                if (source + 2 * g.dimension > pending.values.size()) throw std::logic_error("KV dirty range mismatch");
-                std::copy_n(pending.values.data() + source, g.dimension, keys + i * g.dimension);
-                std::copy_n(pending.values.data() + source + g.dimension, g.dimension, values + i * g.dimension);
+                const auto source = (first + i - pending.first) * token_elements_;
+                if (source + token_elements_ > pending.values.size()) throw std::logic_error("KV dirty range mismatch");
+                for (std::uint32_t head = 0; head < g.heads; ++head) {
+                    const auto column = head * g.dimension;
+                    std::copy_n(pending.values.data() + source + 2 * column, g.dimension, keys + i * width + column);
+                    std::copy_n(pending.values.data() + source + 2 * column + g.dimension, g.dimension, values + i * width + column);
+                }
             }
         }
         finish_batch();
@@ -708,7 +716,7 @@ void FileKvStore::read_separate_rows(std::uint32_t layer, const std::vector<KvRo
     } catch (...) {
         failed_ = true;
         // Keep the aligned buffers alive until the original read completions retire.
-        try { reader->drain(); } catch (...) { std::terminate(); }
+        if (asynchronous) try { reader->drain(); } catch (...) { std::terminate(); }
         throw;
     }
 
@@ -716,6 +724,7 @@ void FileKvStore::read_separate_rows(std::uint32_t layer, const std::vector<KvRo
 std::vector<KvReadSegment> FileKvStore::plan_read(std::uint32_t layer, std::uint32_t head, std::uint64_t block,
                                                 KvBlock & result, std::uint32_t prefix) {
     check_ready();
+    if (geometry_.contiguous_planes) throw std::logic_error("token-major K/V planes use row-range reads");
     if (prefix == 0) prepare_block(layer, head, block, length(layer), result);
     else {
         const auto first = block * geometry_.block_tokens;

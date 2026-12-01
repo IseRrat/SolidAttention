@@ -35,7 +35,7 @@ struct DenseOffload::Impl {
         }
         context.reset(ggml_init({ggml_tensor_overhead() + 1024, nullptr, true}));
         if (!context) throw std::runtime_error("dense offload metadata allocation failed");
-        bank = ggml_new_tensor_4d(context.get(), GGML_TYPE_F16, geometry.dimension, slots, geometry.heads, 2);
+        bank = ggml_new_tensor_3d(context.get(), GGML_TYPE_F16, geometry.token_width(), slots, 2);
         ggml_set_name(bank, "offload_dense_kv_bank");
         buffer.reset(ggml_backend_alloc_ctx_tensors(context.get(), backend));
         if (!buffer) throw std::runtime_error("dense offload layer buffer allocation failed");
@@ -55,7 +55,7 @@ struct DenseOffload::Impl {
         if (!aligned) throw std::logic_error("dense KV staging alignment");
         stats.staging_bytes = ggml_backend_buffer_get_size(staging.get());
         if (uring_available() && ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-            reader = make_uring_reader(2 * geometry.heads);
+            reader = make_uring_reader(2);
         }
     }
     void submit(std::uint32_t target) {
@@ -86,19 +86,19 @@ void DenseOffload::upload_history(std::uint32_t layer, std::uint64_t position) {
     trace::Scope upload("CPU->GPU Load", layer, position);
     impl_->session.account_dense_prefetch();
     const auto & geometry = impl_->session.geometry();
-    const auto bytes = static_cast<std::size_t>(position) * geometry.dimension * sizeof(Half);
+    const auto bytes = static_cast<std::size_t>(position) * geometry.token_width() * sizeof(Half);
     // The bank retains its allocation, but only initialized historical rows
     // participate in this upload. The current row is installed by the graph.
     try {
-        for (int plane = 0; plane < 2; ++plane) for (std::uint32_t head = 0; head < geometry.heads; ++head) {
-            const auto offset = plane * impl_->bank->nb[3] + head * impl_->bank->nb[2];
+        for (int plane = 0; plane < 2; ++plane) {
+            const auto offset = plane * impl_->bank->nb[2];
             ggml_backend_tensor_set_async(impl_->copy_backend, impl_->bank,
                 reinterpret_cast<const char *>(impl_->aligned) + offset, offset, bytes);
         }
         ggml_backend_synchronize(impl_->copy_backend);
     } catch (...) { ggml_backend_synchronize(impl_->copy_backend); throw; }
     ++impl_->stats.uploads;
-    impl_->stats.upload_bytes += bytes * 2 * geometry.heads;
+    impl_->stats.upload_bytes += bytes * 2;
     impl_->phase = Impl::Phase::uploaded;
 }
 void DenseOffload::archive(std::uint32_t layer, std::uint64_t position, const float * keys, const float * values) {
@@ -122,8 +122,7 @@ void DenseOffload::finish_decode() {
 }
 ggml_tensor * DenseOffload::plane(ggml_context * context, bool values) const {
     auto * bank = impl_->bank;
-    return ggml_view_3d(context, bank, bank->ne[0], bank->ne[1], bank->ne[2], bank->nb[1], bank->nb[2],
-        values ? bank->nb[3] : 0);
+    return ggml_view_2d(context, bank, bank->ne[0], bank->ne[1], bank->nb[1], values ? bank->nb[2] : 0);
 }
 DeviceCacheStats DenseOffload::stats() const { return impl_->stats; }
 } // namespace solid

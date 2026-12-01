@@ -202,18 +202,19 @@ std::vector<float> AttentionSession::infllm_prefill(std::uint32_t layer, std::ui
                         const auto source = (positions[i] - position) * token_stride;
                         std::copy_n(current.data() + source, token_stride, prefill_tile_.data() + i * token_stride);
                     }
-                } else for (std::uint32_t head = 0; head < g.heads; ++head) {
-                    auto * target = prefill_tile_.data() + head * rows * stride;
+                } else {
                     std::size_t i = 0;
                     while (i < rows && positions[i] < position) {
                         const auto begin = i++;
                         while (i < rows && positions[i] < position && positions[i] == positions[i - 1] + 1) ++i;
-                        store_->read_rows(layer, head, positions[begin], static_cast<std::uint32_t>(i - begin),
-                                          target + begin * stride, nullptr, planes);
+                        read_prefill_rows(layer, positions[begin], static_cast<std::uint32_t>(i - begin),
+                                          prefill_tile_.data() + begin * stride, rows * stride, planes);
                     }
                     for (; !archived && i < rows; ++i) {
-                        const auto src = (positions[i] - position) * 2 * kwidth + head * stride;
-                        std::copy_n(current.data() + src, stride, target + i * stride);
+                        for (std::uint32_t head = 0; head < g.heads; ++head) {
+                            const auto src = (positions[i] - position) * 2 * kwidth + head * stride;
+                            std::copy_n(current.data() + src, stride, prefill_tile_.data() + (head * rows + i) * stride);
+                        }
                     }
                 }
                 if (!archived) batch.assign(query, query + count * qwidth);
@@ -307,10 +308,8 @@ std::vector<float> AttentionSession::tiled_prefill(std::uint32_t layer, std::uin
             std::vector<Half> planes;
             for (std::uint64_t tile=0;tile<end;tile+=prefill_->tile_capacity()) {
                 const auto valid=static_cast<std::uint32_t>(std::min<std::uint64_t>(prefill_->tile_capacity(),end-tile));
-                for (std::uint32_t h=0;h<g.heads;++h) {
-                    auto * target = prefill_tile_.data() + static_cast<std::size_t>(h) * prefill_->tile_capacity() * 2 * g.dimension;
-                    store_->read_rows(layer, h, tile, valid, target, nullptr, planes);
-                }
+                read_prefill_rows(layer, tile, valid, prefill_tile_.data(),
+                                  static_cast<std::size_t>(prefill_->tile_capacity()) * 2 * g.dimension, planes);
                 prefill_->consume(tile,valid,prefill_tile_);
             }
             auto attended=prefill_->finish();
@@ -407,10 +406,8 @@ void AttentionSession::process_prefill_device(std::uint32_t layer,std::uint64_t 
                 if (key>=first) {
                     prefill_->consume_device(key,valid,{device_kv.data+(key-first)*kwidth,valid*kwidth,*memory});
                 } else {
-                    for (std::uint32_t h=0;h<g.heads;++h) {
-                        auto * target = prefill_tile_.data() + static_cast<std::size_t>(h) * prefill_->tile_capacity() * 2 * g.dimension;
-                        store_->read_rows(layer, h, key, valid, target, nullptr, planes);
-                    }
+                    read_prefill_rows(layer, key, valid, prefill_tile_.data(),
+                                      static_cast<std::size_t>(prefill_->tile_capacity()) * 2 * g.dimension, planes);
                     prefill_->consume(key,valid,prefill_tile_);
                 }
                 key+=valid;
@@ -438,20 +435,43 @@ std::uint64_t AttentionSession::gather_elements() const {
     return static_cast<std::uint64_t>(gather_slots()) *
         (2ull * geometry().heads * geometry().dimension + query_heads_ + (rope_ ? geometry().heads : 0));
 }
-void AttentionSession::read_decode_rows(std::uint32_t layer, const std::vector<KvRowRange> & ranges, AsyncReader * reader, std::size_t depth) {
-    if (auto * file = dynamic_cast<FileKvStore *>(store_.get()); file && geometry().contiguous_planes) {
-        file->read_separate_rows(layer, ranges, reader, depth);
+void AttentionSession::read_prefill_rows(std::uint32_t layer, std::uint64_t first, std::uint32_t count,
+                                          Half * destination, std::size_t head_stride, std::vector<Half> & scratch) {
+    const auto & g = geometry();
+    auto * file = g.contiguous_planes ? dynamic_cast<FileKvStore *>(store_.get()) : nullptr;
+    if (!file) {
+        for (std::uint32_t head = 0; head < g.heads; ++head)
+            store_->read_rows(layer, head, first, count, destination + head * head_stride, nullptr, scratch);
         return;
     }
-    std::vector<Half> scratch;
-    for (const auto & range : ranges) store_->read_rows(layer, range.head, range.first, range.count, range.keys, range.values, scratch);
+
+    // CUDA Prefill still takes head-major tiles. Read each K/V range once
+    // from the llama.cpp-style file and prepare that existing tile format.
+    const auto elements = count * g.token_width();
+    scratch.resize(2 * elements);
+    file->read_separate_rows(layer, {{first, count, scratch.data(), scratch.data() + elements}}, nullptr, 2);
+    for (std::uint32_t head = 0; head < g.heads; ++head) {
+        auto * target = destination + head * head_stride;
+        for (std::size_t token = 0; token < count; ++token) {
+            const auto source = token * g.token_width() + head * g.dimension;
+            std::copy_n(scratch.data() + source, g.dimension, target + 2 * token * g.dimension);
+            std::copy_n(scratch.data() + elements + source, g.dimension, target + (2 * token + 1) * g.dimension);
+        }
+    }
+}
+void AttentionSession::read_decode_rows(std::uint32_t layer, const std::vector<KvRowRange> & ranges, AsyncReader * reader, std::size_t depth) {
+    auto * file = dynamic_cast<FileKvStore *>(store_.get());
+    if (!file || !geometry().contiguous_planes) throw std::logic_error("decode ranges require token-major K/V planes");
+    file->read_separate_rows(layer, ranges, reader, depth);
 }
 void AttentionSession::read_dense_history(std::uint32_t layer, std::uint32_t position, Half * destination, AsyncReader * reader) {
     auto * file = dynamic_cast<FileKvStore *>(store_.get());
-    if (failed_ || sparse_ || !file || position < prefill_tokens_ || position >= geometry().capacity_tokens) {
+    if (failed_ || sparse_ || !file || !destination || position < prefill_tokens_ || position >= geometry().capacity_tokens ||
+        position != file->length(layer)) {
         throw std::logic_error("invalid dense offload history request");
     }
-    file->read_dense_layer(layer, position, gather_slots(), destination, reader);
+    const auto plane = gather_slots() * geometry().token_width();
+    file->read_separate_rows(layer, {{0, position, destination, destination + plane}}, reader, 2);
 }
 void AttentionSession::append_dense_decode(std::uint32_t layer, std::uint64_t position, const float * keys, const float * values) {
     if (failed_ || sparse_ || position < prefill_tokens_ || !keys || !values) throw std::logic_error("invalid dense decode archive");

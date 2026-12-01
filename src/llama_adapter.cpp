@@ -84,7 +84,7 @@ public:
         entries_.resize(blocks);
         context_.reset(ggml_init({ggml_tensor_overhead() + 1024, nullptr, true}));
         if (!context_) throw std::runtime_error("InfLLM cache metadata allocation failed");
-        bank_ = ggml_new_tensor_4d(context_.get(), GGML_TYPE_F16, geometry.dimension, rows_, geometry.heads, 2);
+        bank_ = ggml_new_tensor_3d(context_.get(), GGML_TYPE_F16, width_, rows_, 2);
         ggml_set_name(bank_, "infllm_selected_kv_cache");
         buffer_.reset(ggml_backend_alloc_ctx_tensors(context_.get(), backend));
         if (!buffer_) throw std::runtime_error("InfLLM cache allocation failed");
@@ -113,8 +113,9 @@ public:
     ggml_backend_t backend() const { return backend_; }
     DeviceCacheStats stats() const { return stats_; }
     ggml_tensor * plane(ggml_context * context, bool values) const {
-        return ggml_view_3d(context, bank_, bank_->ne[0], rows_, bank_->ne[2], bank_->nb[1], bank_->nb[2],
-                            values ? bank_->nb[3] : 0);
+        const auto & g = session_.geometry();
+        return ggml_view_3d(context, bank_, g.dimension, rows_, g.heads, bank_->nb[1], g.dimension * sizeof(Half),
+                            values ? bank_->nb[2] : 0);
     }
     void prefetch_fixed(std::uint32_t layer, std::uint64_t position, AsyncReader * reader, std::size_t depth) {
         begin_frame(layer, position);
@@ -217,29 +218,22 @@ private:
               std::uint64_t position = 0, const float * key = nullptr, const float * value = nullptr, const char * phase_name = "SSD->CPU Load") {
         trace::Scope phase;
         if (!loads.empty()) phase.start(phase_name, layer, frame_->second);
-        const auto & geometry = session_.geometry();
-        const auto dim = geometry.dimension;
         std::vector<KvRowRange> ranges;
         for (const auto & load : loads) {
             const bool has_current = key && load.first + load.count - 1 == position;
             const auto history = load.count - static_cast<std::uint32_t>(has_current);
-            for (std::uint32_t h = 0; h < geometry.heads; ++h) {
-                auto * keys = staging_ + static_cast<std::size_t>(h) * rows_ * dim + load.row * dim;
-                auto * values = keys + static_cast<std::size_t>(geometry.heads) * rows_ * dim;
-                if (history) ranges.push_back({h, load.first, history, keys, values});
-                if (has_current) for (std::uint32_t d = 0; d < dim; ++d) {
-                    const auto source = static_cast<std::size_t>(h) * dim + d;
-                    const auto target = static_cast<std::size_t>(history) * dim + d;
-                    keys[target] = to_half(key[source]);
-                    values[target] = to_half(value[source]);
-                }
+            auto * keys = staging_ + load.row * width_;
+            auto * values = keys + rows_ * width_;
+            if (history) ranges.push_back({load.first, history, keys, values});
+            if (has_current) for (std::size_t d = 0; d < width_; ++d) {
+                const auto target = history * width_ + d;
+                keys[target] = to_half(key[d]);
+                values[target] = to_half(value[d]);
             }
         }
         session_.read_decode_rows(layer, ranges, reader, depth);
     }
     void upload(const std::vector<Load> & loads, const char * phase_name = "CPU->GPU Load") {
-        const auto & geometry = session_.geometry();
-        const auto dim = geometry.dimension;
         if (loads.empty()) return;
         trace::Scope phase(phase_name, frame_->first, frame_->second);
         auto ranges = loads;
@@ -257,9 +251,9 @@ private:
             if (copy_owner_) (void) solid_cuda_queue(copy_backend_);
 #endif
             for (const auto & range : transfers) {
-                const auto bytes = static_cast<std::size_t>(range.count) * dim * sizeof(Half);
-                for (int plane = 0; plane < 2; ++plane) for (std::uint32_t h = 0; h < geometry.heads; ++h) {
-                    const auto offset = plane * bank_->nb[3] + h * bank_->nb[2] + range.row * bank_->nb[1];
+                const auto bytes = static_cast<std::size_t>(range.count) * width_ * sizeof(Half);
+                for (int plane = 0; plane < 2; ++plane) {
+                    const auto offset = plane * bank_->nb[2] + range.row * bank_->nb[1];
                     ggml_backend_tensor_set_async(copy_backend_, bank_, reinterpret_cast<const char *>(staging_) + offset, offset, bytes);
                     ++stats_.uploads;
                     stats_.upload_bytes += bytes;
@@ -766,8 +760,8 @@ ggml_tensor * AttentionNode::build(ggml_context * context, ggml_tensor * query, 
         };
         auto * archived_key = contiguous_f32(key);
         auto * archived_value = contiguous_f32(value);
-        auto * current_key = ggml_permute(context, archived_key, 0, 2, 1, 3);
-        auto * current_value = ggml_permute(context, archived_value, 0, 2, 1, 3);
+        auto * current_key = ggml_reshape_2d(context, archived_key, g.token_width(), 1);
+        auto * current_value = ggml_reshape_2d(context, archived_value, g.token_width(), 1);
         auto * history = ggml_custom_4d(context, GGML_TYPE_I32, 1, 1, 1, 1, nullptr, 0, Impl::dense_history, 1, impl_.get());
         ggml_set_name(history, "offload_dense_history_upload");
         if (scheduler) ggml_backend_sched_set_tensor_backend(scheduler, history,
@@ -785,8 +779,13 @@ ggml_tensor * AttentionNode::build(ggml_context * context, ggml_tensor * query, 
         ggml_build_forward_expand(graph, archived_value);
         ggml_build_forward_expand(graph, mask);
         auto * q = ggml_permute(context, contiguous_f32(query), 0, 2, 1, 3);
-        auto * keys = on_device(ggml_set_rows(context, impl_->dense->plane(context, false), current_key, index));
-        auto * values = on_device(ggml_set_rows(context, impl_->dense->plane(context, true), current_value, index));
+        const auto install = [&](ggml_tensor * current, bool values) {
+            auto * plane = on_device(ggml_set_rows(context, impl_->dense->plane(context, values), current, index));
+            return ggml_view_3d(context, plane, g.dimension, slots, g.heads,
+                plane->nb[1], g.dimension * sizeof(Half), 0);
+        };
+        auto * keys = install(current_key, false);
+        auto * values = install(current_value, true);
         auto * flash = on_device(ggml_flash_attn_ext(context, q, keys, values, mask, impl_->scale, 0, 0));
         ggml_prec_set_acc(flash, GGML_PREC_F32);
         ggml_set_name(flash, "offload_dense_flash_attention");
@@ -1165,7 +1164,7 @@ AttentionAdapter::AttentionAdapter(const llama_model * model, const AttentionCon
     }
     KvGeometry geometry{hp.n_layer(), hp.n_head_kv(), hp.n_embd_head_k(), options.block_tokens, capacity, 4096,
                         options.interleaved ? KvLayout::interleaved : KvLayout::separate};
-    geometry.contiguous_planes = !options.in_memory && !options.interleaved;
+    geometry.contiguous_planes = !options.in_memory && !options.interleaved && !options.prefetch;
     geometry.file_capacity_tokens = options.session_file_capacity_tokens;
     geometry.head_interleaved = !options.in_memory && options.gpu_decode && options.infllm_attention &&
         options.prefetch && options.sparse && options.interleaved && options.fuse_kv_projection;

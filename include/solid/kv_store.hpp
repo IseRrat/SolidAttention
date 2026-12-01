@@ -26,6 +26,7 @@ struct KvGeometry {
     std::uint32_t capacity_tokens = 0;
     std::uint32_t alignment = 4096;
     KvLayout layout = KvLayout::separate;
+    // llama.cpp FlashAttention layout: each layer has K and V planes of [token][head][dimension].
     bool contiguous_planes = false;
     // 仅决定磁盘跨度；capacity_tokens 仍决定有效位置和设备工作区容量。
     std::uint32_t file_capacity_tokens = 0;
@@ -33,7 +34,8 @@ struct KvGeometry {
     bool head_interleaved = false;
 
     std::uint32_t cache_heads() const { return head_interleaved ? 1 : heads; }
-    std::uint64_t cache_width() const { return static_cast<std::uint64_t>(dimension) * (head_interleaved ? heads : 1); }
+    std::uint64_t token_width() const { return static_cast<std::uint64_t>(heads) * dimension; }
+    std::uint64_t cache_width() const { return head_interleaved ? token_width() : dimension; }
 
     void validate() const;
     std::uint32_t file_capacity() const { return file_capacity_tokens ? file_capacity_tokens : capacity_tokens; }
@@ -81,7 +83,6 @@ struct KvReadSegment {
     std::size_t bytes = 0;
 };
 struct KvRowRange {
-    std::uint32_t head;
     std::uint64_t first;
     std::uint32_t count;
     Half * keys;
@@ -182,8 +183,6 @@ public:
     void read(std::uint32_t layer, std::uint32_t head, std::uint64_t block, KvBlock & destination) override;
     void read_rows(std::uint32_t layer, std::uint32_t head, std::uint64_t first, std::uint32_t count,
                    Half * keys, Half * values, std::vector<Half> & scratch) override;
-    void read_dense_layer(std::uint32_t layer, std::uint32_t count, std::uint32_t slots, Half * destination,
-                          AsyncReader * reader);
     // 直接读取 token-major 的完整多头 KV，供 Prefill 按原始行格式上传。
     void read_head_rows(std::uint32_t layer, std::uint64_t first, std::uint32_t count, Half * destination);
     void read_separate_rows(std::uint32_t layer, const std::vector<KvRowRange> & ranges, AsyncReader * reader,

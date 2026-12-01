@@ -160,20 +160,21 @@ void operations() {
 // layers, private ranker stream, native completion and one allocated graph reused
 // across decode positions. CPU scalar sparse attention is the numerical oracle.
 void decode(int device,bool packed,solid::ScheduleMode mode,bool infllm=false,bool baseline=false,bool prefetch_ahead=true,bool separate=false,bool coalesce_uploads=true,bool per_completion=false,bool gate_history=false) {
-    const solid::KvGeometry g{2,2,128,2,32,64,baseline||separate?solid::KvLayout::separate:solid::KvLayout::interleaved};
+    solid::KvGeometry g{2,2,128,2,32,64,baseline||separate?solid::KvLayout::separate:solid::KvLayout::interleaved};
+    g.contiguous_planes = baseline;
     const solid::SparseBudget budget=infllm?solid::SparseBudget{6,1,2,2,true,true}:solid::SparseBudget{6,1,1,1};
     const auto rope=infllm?std::optional<solid::RelativeRope>{{128,10000.f,true}}:std::nullopt;
     std::unique_ptr<ggml_backend,decltype(&ggml_backend_free)> gpu(ggml_backend_cuda_init(device),ggml_backend_free),
         cpu(ggml_backend_cpu_init(),ggml_backend_free);
     require(gpu && cpu,"decode check backends");
     auto gate=gate_history?std::make_unique<ArchiveGate>(gpu.get()):nullptr;
-    auto file=gate_history?std::make_unique<test_prefetch::File>():nullptr;
+    auto file=gate_history||baseline?std::make_unique<test_prefetch::File>():nullptr;
     auto reader=baseline?nullptr:std::make_unique<test_prefetch::Reader>(file.get());
     if (gate) {
         auto * pending=reader.get();
         reader->before_wait=[&,pending] { gate->wait(pending->pending.back().offset>=g.block_offset(1,0,0)?1:0); };
     }
-    std::unique_ptr<solid::KvStore> store=gate_history?
+    std::unique_ptr<solid::KvStore> store=gate_history||baseline?
         std::unique_ptr<solid::KvStore>{std::make_unique<solid::FileKvStore>(g,std::move(file),2048)}:
         std::unique_ptr<solid::KvStore>{std::make_unique<solid::MemoryKvStore>(g)};
     solid::AttentionSession session(std::move(store),4,budget,true,6,{}, {},std::move(reader),budget.cache_slots(g),{},rope,prefetch_ahead);

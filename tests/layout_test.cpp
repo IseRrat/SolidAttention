@@ -60,19 +60,38 @@ solid::IoStats run(solid::KvLayout layout) {
 
 void contiguous_plane_reads() {
     const solid::KvGeometry g{1, 2, 4, 3, 13, 64, solid::KvLayout::separate, true};
-    solid::FileKvStore store(g, std::make_unique<File>(), 4 * 2 * 2 * 4 * sizeof(solid::Half));
+    auto file = std::make_unique<File>();
+    const auto * raw = file.get();
+    solid::FileKvStore store(g, std::move(file), 4 * 2 * 2 * 4 * sizeof(solid::Half));
     constexpr std::size_t width = 4;
     for (std::uint64_t p = 0; p < 11; ++p) {
         std::vector<solid::Half> kv(16);
         for (std::size_t i = 0; i < kv.size(); ++i) kv[i] = static_cast<solid::Half>(p * 16 + i);
         store.append_interleaved(0, p, kv);
     }
+    const auto k_offset = g.block_offset(0, 0, 0);
+    const auto v_offset = k_offset + g.value_offset();
+    for (std::size_t token = 0; token < 8; ++token) {
+        for (std::size_t head = 0; head < 2; ++head) for (std::size_t d = 0; d < width; ++d) {
+            const auto index = (token * 2 * width + head * width + d) * sizeof(solid::Half);
+            solid::Half k = 0, v = 0;
+            std::memcpy(&k, raw->bytes.data() + k_offset + index, sizeof k);
+            std::memcpy(&v, raw->bytes.data() + v_offset + index, sizeof v);
+            require(k == token * 16 + head * 8 + d && v == k + width, "file must store complete token rows in separate K/V planes");
+        }
+    }
+    std::vector<solid::Half> all_keys(80), all_values(80);
+    const auto range_before = store.io_stats();
+    store.read_separate_rows(0, {{1, 10, all_keys.data(), all_values.data()}}, nullptr, 2);
+    require(store.io_stats().read_requests - range_before.read_requests == 2, "entire token range must use one read per plane");
+    require(all_keys[79] == 171 && all_values[79] == 175, "full width read lost the dirty suffix");
+
     // Rows 1–7 are committed. Rows 8–10 still live in the write buffer.
     std::vector<solid::Half> keys(40), values(40), interleaved(80), scratch;
     const auto before = store.io_stats();
     store.read_rows(0, 1, 1, 10, keys.data(), values.data(), scratch);
     require(store.io_stats().read_requests - before.read_requests == 2, "one read per committed plane");
-    require(store.io_stats().read_bytes - before.read_bytes == 7 * 2 * width * sizeof(solid::Half), "dirty rows were read from disk");
+    require(store.io_stats().read_bytes - before.read_bytes == 7 * 2 * g.token_width() * sizeof(solid::Half), "dirty rows were read from disk");
     store.read_rows(0, 1, 1, 10, interleaved.data(), nullptr, scratch);
     for (std::size_t p = 0; p < 10; ++p) for (std::size_t d = 0; d < width; ++d) {
         const auto k = (p + 1) * 16 + 8 + d;
