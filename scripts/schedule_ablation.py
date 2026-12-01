@@ -119,7 +119,7 @@ def audit_schedule(path, mode, *, blocks=False):
                  selection: [append, "q_d2h_ready"] if serial else ["q_d2h_ready"],
                  "kv_projection_to_host": [] if serial else [selection],
                  "kv_d2h_ready": ["kv_projection_to_host"], "miss_read_and_reconcile": [selection],
-                 "history_h2d": ["miss_read_and_reconcile"] if serial else [selection],
+                 "history_h2d": ["miss_read_and_reconcile"] if serial or mode == "overlap+sync_reuse" else [selection],
                  append: ["kv_d2h_ready"] if serial else ["kv_d2h_ready", selection],
                  "current_h2d": [append] if serial else [append],
                  "attention_until_boundary": ["current_h2d", "history_h2d"] if serial else ["current_h2d"], "buffered_ssd_store": [append] if serial else ["attention_until_boundary", append],
