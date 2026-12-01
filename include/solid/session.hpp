@@ -110,6 +110,8 @@ public:
     // 把已从设备收回的新 KV 追加到该层写缓冲，供后续读请求访问。
     void archive_device_kv(std::uint32_t layer, std::uint64_t position, const std::vector<Half> & kv);
 private:
+    void read_prefill_rows(std::uint32_t layer, std::uint64_t first, std::uint32_t count,
+                           Half * destination, std::size_t head_stride, std::vector<Half> & scratch);
     std::unique_ptr<KvStore> store_;
     std::unique_ptr<RepresentativeIndex> representatives_;
     std::unique_ptr<Prefetcher> prefetch_;
