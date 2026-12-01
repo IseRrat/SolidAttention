@@ -1190,7 +1190,12 @@ AttentionAdapter::AttentionAdapter(const llama_model * model, const AttentionCon
         }
     }
     SparseBudget budget;
+    // SSD Sparse 基线只受 2.5K 总上限约束，短请求连同后续生成的 KV 全保留。
+    // 其余稀疏路径沿用原来的 25% / 1K 默认预算。
+    const bool sparse_offload = options.sparse && !options.in_memory && !options.prefetch &&
+        !options.interleaved && !options.fuse_kv_projection;
     budget.total = options.context_budget_tokens ? options.context_budget_tokens :
+        sparse_offload ? std::min<std::uint32_t>(capacity,2560) :
         static_cast<std::uint32_t>(prefill_tokens < 4096 ? std::max<std::uint64_t>(1, prefill_tokens / 4) : 1024);
     if (options.context_budget_tokens) { budget.initial = options.init_tokens; budget.local = options.local_tokens; }
     else {
