@@ -667,8 +667,12 @@ std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64
     }
     // 此分支的 Load 是整批依赖：所有正式 KV 读好后，才向上传方交付任何块。
     // 不调用 ReadyBlock，因此即使 reader 一次返回多笔回执，也不会提前启动 H2D。
-    if (serial_load) for (const auto & lease:result)
-        while (slots_.entry(lease.slot).state==SlotState::loading) poll(true);
+    if (serial_load) {
+        for (const auto & lease:result)
+            while (slots_.entry(lease.slot).state==SlotState::loading) poll(true);
+        // 读取阶段到最后一笔回执为止，不把随后提交 H2D 的 CPU 时间画成读盘。
+        read_phase_.reset();
+    }
     std::vector<bool> delivered(result.size(),false);
     std::map<BlockIdentity,std::size_t> result_indices;
     if (stage || per_completion) for (std::size_t i=0;i<result.size();++i) result_indices.emplace(result[i].identity,i);
