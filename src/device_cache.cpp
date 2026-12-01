@@ -528,7 +528,7 @@ void DeviceCache::stage_ready_batch(const std::vector<SlotLease> & leases,const 
 // 把逻辑 token 位置映射为显存槽位和掩码，保留当前 attention 的读租约。
 std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_leases, const std::vector<HeadSelection> & selection,
                                        bool deferred_upload,const CurrentDeviceKv * current,bool keep_history_in_flight,
-                                       std::uint32_t local_window) {
+                                       std::uint32_t local_window,std::vector<std::int32_t> * compact_plan,std::uint32_t compact_budget) {
     if (!attention_.empty()) throw std::logic_error("previous device attention has not completed");
     if (keep_history_in_flight && (!deferred_upload || !current || !transport_.defer_prefetch_slots() || transport_.aliases_host_slots())) {
         throw std::logic_error("in-flight history requires a fenced device copy queue");
@@ -608,9 +608,12 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
     }
     if (!deferred_upload) wait_transfers();
     const auto tokens = tokens_per_head();
-    std::vector<Half> mask(static_cast<std::size_t>(tokens) * query_heads_, Half{0xfc00});
+    // 紧凑路径只输出每个已选 token 的物理行号，末尾两个数记录近期/历史有效数量。
+    // 稠密 mask 留在设备生成，避免每层在 CPU 填充并上传整个槽位空间。
+    std::vector<Half> mask(compact_plan?0:static_cast<std::size_t>(tokens) * query_heads_, Half{0xfc00});
+    if (compact_plan) compact_plan->assign(static_cast<std::size_t>(compact_budget+2)*geometry_.heads,0);
     const auto marker_offset = mask.size();
-    if (local_window) mask.resize(marker_offset + static_cast<std::size_t>(tokens) * geometry_.heads, Half{0});
+    if (local_window && !compact_plan) mask.resize(marker_offset + static_cast<std::size_t>(tokens) * geometry_.heads, Half{0});
     const auto block_key = [](const SlotLease & lease) {
         return std::make_pair(lease.identity.head, lease.identity.block);
     };
@@ -620,6 +623,8 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
         if (selection[head].positions.empty()) throw std::invalid_argument("empty device attention selection");
         auto found = used.end();
         std::uint32_t global_rank = 0;
+        auto * compact=compact_plan?compact_plan->data()+static_cast<std::size_t>(head)*(compact_budget+2):nullptr;
+        if (compact) compact[compact_budget]=std::min<std::uint64_t>(selection[head].positions.back()+1,local_window);
         for (const auto position : selection[head].positions) {
             const auto key = std::make_pair(geometry_.head_interleaved ? 0u : head, position / geometry_.block_tokens);
             if (found == used.end() || block_key(*found) != key) {
@@ -630,8 +635,14 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
                 throw std::invalid_argument("device selection has no matching versioned slot");
             }
             const auto row = (found->slot % slots_.slots_per_head()) * geometry_.block_tokens + position % geometry_.block_tokens;
-            for (auto q = head * group; q < (head + 1) * group; ++q) mask[static_cast<std::size_t>(q) * tokens + row] = 0;
             const auto distance = selection[head].positions.back() - position;
+            if (compact) {
+                const auto index=distance<local_window?local_window-distance-1:local_window+global_rank++;
+                if (index>=compact_budget) throw std::logic_error("compact selection exceeds token budget");
+                compact[index]=static_cast<std::int32_t>(row);
+                continue;
+            }
+            for (auto q = head * group; q < (head + 1) * group; ++q) mask[static_cast<std::size_t>(q) * tokens + row] = 0;
             if (local_window) {
                 if (distance < local_window) {
                     mask[marker_offset + static_cast<std::size_t>(head) * tokens + row] =
@@ -644,6 +655,7 @@ std::vector<Half> DeviceCache::prepare(const std::vector<SlotLease> & host_lease
                 }
             }
         }
+        if (compact) compact[compact_budget+1]=global_rank;
     }
     if (epoch_ == std::numeric_limits<std::uint64_t>::max()) throw std::overflow_error("attention epoch exhausted");
     ++epoch_;

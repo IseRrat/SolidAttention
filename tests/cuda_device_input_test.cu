@@ -261,8 +261,11 @@ void decode(int device,bool packed,solid::ScheduleMode mode,bool infllm=false,bo
         if (infllm) {
             require(nodes[layer]->local_attention_node()!=nullptr,"native local attention graph missing");
             ggml_build_forward_expand(graph,nodes[layer]->local_attention_node());
-            ggml_backend_sched_set_tensor_backend(scheduler.get(),nodes[layer]->metadata_node(),cpu.get());
-            ggml_build_forward_expand(graph,nodes[layer]->metadata_node());
+            if(auto * metadata=nodes[layer]->metadata_node()) {
+                if(solid::device_op(metadata)!=solid::DeviceOp::staged_indices)
+                    ggml_backend_sched_set_tensor_backend(scheduler.get(),metadata,cpu.get());
+                ggml_build_forward_expand(graph,metadata);
+            }
         }
     }
     nodes[1]->defer_completion();
@@ -342,7 +345,7 @@ int main(int argc,char ** argv) {
     try {
         if (argc>3) throw std::invalid_argument("unexpected device check argument");
         const int device=argc==3?std::stoi(argv[2]):0; checked(cudaSetDevice(device),"select device");
-        { std::unique_ptr<ggml_backend,decltype(&ggml_backend_free)> gpu(ggml_backend_cuda_init(device),ggml_backend_free); check_staged_indices(gpu.get()); }
+        { std::unique_ptr<ggml_backend,decltype(&ggml_backend_free)> gpu(ggml_backend_cuda_init(device),ggml_backend_free); check_staged_indices(gpu.get()); check_compact_plan(gpu.get()); }
         operations();
         for (bool packed:{false,true}) for (auto mode:{solid::ScheduleMode::naive,solid::ScheduleMode::overlap,solid::ScheduleMode::sync_reuse}) decode(device,packed,mode);
         for (auto mode:{solid::ScheduleMode::naive,solid::ScheduleMode::overlap,solid::ScheduleMode::sync_reuse}) decode(device,false,mode,true);

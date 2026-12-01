@@ -142,7 +142,7 @@ void cross_layer() {
         "a different layer supplied the current block prefix");
     cache.finish(); host.finish();
 }
-void packed_heads(std::uint32_t heads) {
+void packed_heads(std::uint32_t heads,bool compact=false) {
     solid::KvGeometry g{1,heads,128,32,64,4096,solid::KvLayout::interleaved};
     g.head_interleaved = true;
     const auto width = 2 * g.heads * g.dimension;
@@ -167,7 +167,8 @@ void packed_heads(std::uint32_t heads) {
         const auto leases = host.resolve_history(0, p, selection);
         const auto kv = token(g, 0, p);
         const solid::CurrentDeviceKv current{0,p,{kv.data(),kv.size(),solid::DeviceMemory::host_emulator},true};
-        const auto mask = cache.prepare(leases, selection, true, &current, false, 16);
+        std::vector<std::int32_t> plan;
+        const auto mask = cache.prepare(leases, selection, true, &current, false, 16,compact?&plan:nullptr,64);
         for (const auto & lease : leases) host.unpin(lease);
         cache.wait_transfers();
         const auto history = cache.find({0,0,0,32});
@@ -182,7 +183,18 @@ void packed_heads(std::uint32_t heads) {
             require(std::equal(expected.begin(), expected.end(), actual.begin() + (t-32)*width),
                 "packed current row or its tail prefix changed");
         }
-        for (std::uint32_t q = 0; q < 8; ++q) {
+        if (compact) {
+            require(mask.empty() && plan.size()==66*heads,"compact plan retained a dense host mask");
+            for(std::uint32_t h=0;h<heads;++h) {
+                const auto * rows=plan.data()+h*66;
+                require(rows[64]==16 && rows[65]==p+1-16,"compact plan valid counts");
+                for(std::uint64_t t=0;t<=p;++t) {
+                    const auto device=t<32?history:tail;
+                    const auto rank=p-t<16 ? 15-(p-t) : 16+t;
+                    require(rows[rank]==device->slot*32+t%32,"compact plan changed chronological row order");
+                }
+            }
+        } else for (std::uint32_t q = 0; q < 8; ++q) {
             const auto row = tail->slot * g.block_tokens + p%g.block_tokens;
             require(mask[q*cache.tokens_per_head() + row] == 0, "packed slot not shared by every query head");
         }
@@ -205,7 +217,7 @@ void packed_heads(std::uint32_t heads) {
 }
 }
 int main() {
-    try { prefix_and_gap(); cold_and_failure(false); cold_and_failure(true); cross_layer(); packed_heads(4); packed_heads(2);
+    try { prefix_and_gap(); cold_and_failure(false); cold_and_failure(true); cross_layer(); packed_heads(4); packed_heads(2); packed_heads(4,true); packed_heads(2,true);
         std::cout<<"current device rows, prefix generations, partial gaps and delayed copy ownership passed\n"; return 0; }
     catch (const std::exception & error) { std::cerr<<error.what()<<'\n'; return 1; }
 }

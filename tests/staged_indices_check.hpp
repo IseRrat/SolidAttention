@@ -33,3 +33,39 @@ inline void check_staged_indices(ggml_backend_t backend) {
         if(actual!=expected) throw std::runtime_error("staged indices order/padding mismatch");
     }
 }
+// 两种 GQA 头拥有不同的有效近期/历史数量，验证紧凑计划和 I32 依赖复制。
+inline void check_compact_plan(ggml_backend_t backend) {
+    std::unique_ptr<ggml_context,decltype(&ggml_free)> ctx(ggml_init({1024*1024,nullptr,true}),ggml_free);
+    constexpr int total=11,local=4,heads=2,group=3;
+    auto * plan=ggml_new_tensor_2d(ctx.get(),GGML_TYPE_I32,total+2,heads);
+    auto * k=ggml_new_tensor_3d(ctx.get(),GGML_TYPE_F32,1,heads,1);
+    auto * q=ggml_new_tensor_3d(ctx.get(),GGML_TYPE_F32,1,heads*group,1);
+    auto * token=solid::device_query_token(ctx.get(),q);
+    auto * kv=solid::device_consolidate_kv(ctx.get(),k,k,q,token);
+    auto * copied=solid::device_release_mask(ctx.get(),plan,kv,q);
+    auto * mask=solid::device_compact_mask(ctx.get(),copied,heads*group,local);
+    auto * graph=ggml_new_graph_custom(ctx.get(),32,false);ggml_build_forward_expand(graph,mask);
+    std::unique_ptr<ggml_backend_buffer,decltype(&ggml_backend_buffer_free)> buf(ggml_backend_alloc_ctx_tensors(ctx.get(),backend),ggml_backend_buffer_free);
+    std::vector<float> zero(heads*group,0);
+    ggml_backend_tensor_set(k,zero.data(),0,ggml_nbytes(k));
+    ggml_backend_tensor_set(q,zero.data(),0,ggml_nbytes(q));
+    for (int epoch=0;epoch<8;++epoch) {
+        std::vector<std::int32_t> input((total+2)*heads),copy(input.size());
+        std::vector<solid::Half> actual(total*heads*group),expected(actual.size(),solid::Half{0xfc00});
+        for (int h=0;h<heads;++h) {
+            const int recent=(epoch+h)%(local+1),history=(epoch*3+h)%(total-local+1);
+            auto * row=input.data()+h*(total+2);
+            for(int i=0;i<total;++i) row[i]=0x12340000+epoch*100+h*total+i;
+            row[total]=recent;row[total+1]=history;
+            for(int g=0;g<group;++g) {
+                auto * valid=expected.data()+(h*group+g)*total;
+                for(int i=local-recent;i<local+history;++i) valid[i]=0;
+            }
+        }
+        ggml_backend_tensor_set(plan,input.data(),0,ggml_nbytes(plan));
+        if(ggml_backend_graph_compute(backend,graph)!=GGML_STATUS_SUCCESS) throw std::runtime_error("compact row plan compute");
+        ggml_backend_tensor_get(copied,copy.data(),0,ggml_nbytes(copied));
+        ggml_backend_tensor_get(mask,actual.data(),0,ggml_nbytes(mask));
+        if(copy!=input || actual!=expected) throw std::runtime_error("compact row plan mask or I32 copy mismatch");
+    }
+}

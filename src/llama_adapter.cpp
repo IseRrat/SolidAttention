@@ -356,6 +356,8 @@ struct AttentionNode::Impl {
     ggml_tensor * host = nullptr;
     ggml_tensor * metadata = nullptr;
     ggml_tensor * local_logits = nullptr;
+    // CUDA Solid 只上传已选行号及有效数量，联合 mask 在 GPU 生成。
+    bool compact_plan = false;
     std::int64_t local_source_rows = 0;
     ggml_tensor * early = nullptr;
     ggml_tensor * flash = nullptr;
@@ -622,6 +624,7 @@ struct AttentionNode::Impl {
                 *static_cast<float *>(destination->data)=0;
             } else if (self.prefetch) {
                 std::vector<Half> result;
+                std::vector<std::int32_t> plan;
                 if (self.direct) {
                     const auto * source = destination->src[0];
                     if (!self.device_kv || !self.device_kv->data) throw std::logic_error("device KV allocation missing");
@@ -629,7 +632,8 @@ struct AttentionNode::Impl {
                         static_cast<std::size_t>(self.device_kv->ne[0]),*self.direct};
                     if (early) {
                         if (source->type!=GGML_TYPE_F32 || ggml_nelements(source)!=1) throw std::logic_error("device KV ready token missing");
-                        result=self.prefetch->decode_device(self.layer,self.frame->positions.front(),keys,self.device_kv);
+                        result=self.prefetch->decode_device(self.layer,self.frame->positions.front(),keys,self.device_kv,
+                            self.compact_plan ? &plan : nullptr);
                     } else {
                         if (source->type!=GGML_TYPE_F16 || !ggml_is_contiguous(source) || ggml_nelements(source)!=ggml_nelements(self.device_kv)) {
                             throw std::logic_error("serial KV offload shape differs from device KV");
@@ -643,8 +647,13 @@ struct AttentionNode::Impl {
                 } else result = early ? self.prefetch->decode(self.layer, self.frame->positions.front(), {}, inputs[0], self.packed_inputs ? std::vector<float>{} : inputs[1], self.packed_inputs) :
                     self.prefetch->decode(self.layer, self.frame->positions.front(), inputs[0], inputs[1], inputs[2], self.packed_inputs);
                 self.epoch = self.prefetch->attention_epoch();
-                if (result.size() != static_cast<std::size_t>(ggml_nelements(destination))) throw std::logic_error("prefetch mask shape");
-                std::memcpy(destination->data, result.data(), result.size() * sizeof(Half));
+                if (self.compact_plan) {
+                    if (plan.size()!=static_cast<std::size_t>(ggml_nelements(destination))) throw std::logic_error("prefetch row plan shape");
+                    std::memcpy(destination->data,plan.data(),plan.size()*sizeof(std::int32_t));
+                } else {
+                    if (result.size() != static_cast<std::size_t>(ggml_nelements(destination))) throw std::logic_error("prefetch mask shape");
+                    std::memcpy(destination->data, result.data(), result.size() * sizeof(Half));
+                }
             } else if (self.selected_cache) {
                 const auto position = self.frame->positions.front();
                 const auto after_append = [&] {
@@ -670,7 +679,14 @@ struct AttentionNode::Impl {
             }
         } catch (...) {
             self.failure->capture(std::current_exception(), self.layer, self.frame->positions.empty() ? 0 : self.frame->positions.front());
-            if (self.prefetch) {
+            if (self.compact_plan) {
+                try { self.prefetch->quiesce(); }
+                catch (...) { self.failure->capture(std::current_exception(),self.layer,self.frame->positions.front()); }
+                self.epoch=self.prefetch->attention_epoch();
+                std::fill_n(static_cast<std::int32_t *>(destination->data),ggml_nelements(destination),0);
+                for (std::uint32_t h=0;h<self.session.geometry().heads;++h)
+                    static_cast<std::int32_t *>(destination->data)[h*(self.session.budget().total+2)+self.session.budget().total]=1;
+            } else if (self.prefetch) {
                 // The remaining graph uses a finite fallback row. Finish every
                 // producer before that graph can read the shared device bank.
                 try { self.prefetch->quiesce(); }
@@ -878,11 +894,14 @@ ggml_tensor * AttentionNode::build(ggml_context * context, ggml_tensor * query, 
         }
     }
     if (impl_->gathered && query->ne[2] != 1) throw std::invalid_argument("gathered attention requires one decode token");
-    const auto elements = impl_->selected_cache ? static_cast<std::uint64_t>(impl_->session.gather_slots()) *
+    impl_->compact_plan=impl_->prefetch && impl_->prefetch->early_enabled() &&
+        impl_->direct==DeviceMemory::cuda && impl_->local_logits;
+    const auto elements = impl_->compact_plan ? static_cast<std::uint64_t>(impl_->session.budget().total+2)*g.heads :
+        impl_->selected_cache ? static_cast<std::uint64_t>(impl_->session.gather_slots()) *
         (2 + impl_->session.query_heads() + g.heads) : impl_->prefetch ? static_cast<std::uint64_t>(impl_->prefetch->tokens_per_head()) *
         (impl_->session.query_heads() + (impl_->session.relative_rope() ? g.heads : 0)) :
                                           impl_->session.gather_elements();
-    auto * result = ggml_custom_4d(context, impl_->gathered ? GGML_TYPE_F16 : GGML_TYPE_F32,
+    auto * result = ggml_custom_4d(context, impl_->compact_plan ? GGML_TYPE_I32 : impl_->gathered ? GGML_TYPE_F16 : GGML_TYPE_F32,
                                    impl_->prefill_output?1:(impl_->gathered ? static_cast<int64_t>(elements) : query->ne[0] * query->ne[1]),
                                    impl_->prefill_output || impl_->gathered ? 1 : query->ne[2], 1, 1,
                                    inputs, input_count, Impl::compute, 1, impl_.get());
@@ -928,38 +947,45 @@ ggml_tensor * AttentionNode::build(ggml_context * context, ggml_tensor * query, 
     };
     const auto infllm_attention = [&](ggml_tensor * q, ggml_tensor * keys, ggml_tensor * values,
                                       ggml_tensor * mask, std::size_t marker_offset) {
-        const auto slots = mask->ne[0];
+        const auto slots = impl_->compact_plan ? keys->ne[1] : mask->ne[0];
         const auto & rope = *impl_->session.relative_rope();
-        auto * markers = ggml_view_1d(context, impl_->host, slots * g.heads, marker_offset);
+        auto * markers = impl_->compact_plan ? nullptr : ggml_view_1d(context, impl_->host, slots * g.heads, marker_offset);
         if (impl_->local_logits) {
             const auto local = impl_->session.budget().local;
             const auto total = impl_->session.budget().total;
             const auto global = total - local;
             const auto query_heads = impl_->session.query_heads();
             impl_->local_source_rows = keys->ne[1];
-            if (impl_->prefetch && impl_->direct==DeviceMemory::cuda) {
-                // mask 的根张量已经由 release_mask 放在 GPU；复用它的 marker
-                // 尾部，不再从 CPU 单独复制索引和 marker 视图。
-                auto * device_markers=ggml_view_1d(context,mask->view_src,slots*g.heads,marker_offset);
-                impl_->metadata=on_device(device_staged_indices(context,device_markers,mask,total,g.heads,local));
+            ggml_tensor * metadata=nullptr, * joint_mask=nullptr;
+            if (impl_->compact_plan) {
+                metadata=mask;
+                joint_mask=on_device(device_compact_mask(context,metadata,query_heads,local));
             } else {
-                ggml_tensor * sources[]{markers, impl_->host};
-                impl_->metadata = ggml_custom_4d(context, GGML_TYPE_I32, total, g.heads, 2, 1,
-                                                sources, 2, Impl::staged_metadata, 1, impl_.get());
-                ggml_set_name(impl_->metadata, "infllm_staged_indices");
+                if (impl_->prefetch && impl_->direct==DeviceMemory::cuda) {
+                    // mask 的根张量已经由 release_mask 放在 GPU；复用它的 marker
+                    // 尾部，不再从 CPU 单独复制索引和 marker 视图。
+                    auto * device_markers=ggml_view_1d(context,mask->view_src,slots*g.heads,marker_offset);
+                    impl_->metadata=on_device(device_staged_indices(context,device_markers,mask,total,g.heads,local));
+                } else {
+                    ggml_tensor * sources[]{markers, impl_->host};
+                    impl_->metadata = ggml_custom_4d(context, GGML_TYPE_I32, total, g.heads, 2, 1,
+                                                    sources, 2, Impl::staged_metadata, 1, impl_.get());
+                    ggml_set_name(impl_->metadata, "infllm_staged_indices");
+                }
+                auto * logical = ggml_view_3d(context, impl_->metadata, total, 1, g.heads,
+                    total * sizeof(std::int32_t), total * sizeof(std::int32_t), total * g.heads * sizeof(std::int32_t));
+                logical = ggml_reshape_2d(context, logical, total, g.heads);
+                auto * head_mask = ggml_view_3d(context, mask, 1, slots, g.heads,
+                    sizeof(Half), slots * (query_heads / g.heads) * sizeof(Half), 0);
+                joint_mask = on_device(ggml_get_rows(context, head_mask, logical));
+                joint_mask = ggml_reshape_3d(context, joint_mask, total, 1, g.heads);
+                joint_mask = on_device(ggml_repeat_4d(context, joint_mask, total, query_heads / g.heads, g.heads, 1));
+                joint_mask = ggml_reshape_3d(context, joint_mask, total, 1, query_heads);
+                metadata=impl_->metadata;
             }
-            auto * logical = ggml_view_3d(context, impl_->metadata, total, 1, g.heads,
-                total * sizeof(std::int32_t), total * sizeof(std::int32_t), total * g.heads * sizeof(std::int32_t));
-            logical = ggml_reshape_2d(context, logical, total, g.heads);
-            auto * head_mask = ggml_view_3d(context, mask, 1, slots, g.heads,
-                sizeof(Half), slots * (query_heads / g.heads) * sizeof(Half), 0);
-            auto * joint_mask = on_device(ggml_get_rows(context, head_mask, logical));
-            joint_mask = ggml_reshape_3d(context, joint_mask, total, 1, g.heads);
-            joint_mask = on_device(ggml_repeat_4d(context, joint_mask, total, query_heads / g.heads, g.heads, 1));
-            joint_mask = ggml_reshape_3d(context, joint_mask, total, 1, query_heads);
             const auto indices = [&](std::uint32_t count, std::uint32_t first) {
-                return on_device(ggml_cont(context, ggml_view_2d(context, impl_->metadata, count, g.heads,
-                    total * sizeof(std::int32_t), first * sizeof(std::int32_t))));
+                return on_device(ggml_cont(context, ggml_view_2d(context, metadata, count, g.heads,
+                    metadata->nb[1], first * sizeof(std::int32_t))));
             };
             auto * local_indices = indices(local, 0);
             auto * global_indices = global ? indices(global, local) : nullptr;
@@ -1031,7 +1057,8 @@ ggml_tensor * AttentionNode::build(ggml_context * context, ggml_tensor * query, 
         auto * keys = ggml_view_3d(context, bank, g.dimension, slots, g.heads, stride, head_stride, 0);
         auto * values = ggml_view_3d(context, bank, g.dimension, slots, g.heads, stride, head_stride,
             g.layout==KvLayout::interleaved?g.dimension*sizeof(Half):bank->nb[3]);
-        auto * mask = ggml_view_3d(context, result, slots, 1, impl_->session.query_heads(), slots * sizeof(Half), slots * sizeof(Half), 0);
+        auto * mask = impl_->compact_plan ? ggml_reshape_2d(context,result,impl_->session.budget().total+2,g.heads) :
+            ggml_view_3d(context, result, slots, 1, impl_->session.query_heads(), slots * sizeof(Half), slots * sizeof(Half), 0);
         auto * q = query->type == GGML_TYPE_F32 ? query : ggml_cast(context, query, GGML_TYPE_F32);
         q = ggml_permute(context, q, 0, 2, 1, 3);
         if (impl_->session.relative_rope()) {

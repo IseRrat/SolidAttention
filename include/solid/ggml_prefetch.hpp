@@ -41,7 +41,8 @@ public:
     std::vector<Half> decode_half(std::uint32_t layer, std::uint64_t position, const std::vector<Half> & kv, DeviceKeys keys,
                                   std::optional<DeviceQuery> serial_query = {},ggml_tensor * device_source = nullptr);
     // 当前设备 KV 到达后的汇合入口，安装本层 attention 所需数据并安排归档。
-    std::vector<Half> decode_device(std::uint32_t layer, std::uint64_t position, DeviceKeys keys, ggml_tensor * source);
+    // plan 非空时输出紧凑行号计划，省去主机稠密 mask 的生成和上传。
+    std::vector<Half> decode_device(std::uint32_t layer, std::uint64_t position, DeviceKeys keys, ggml_tensor * source, std::vector<std::int32_t> * plan = nullptr);
     void begin_prefetch(std::uint32_t layer, std::uint64_t position);
     // 图 11(b) 的阶段边界：整批预取上传完成后，图才回传当前 KV。
     void wait_naive_prefetch();
@@ -57,6 +58,6 @@ private:
                      bool covers,bool asynchronous = true,bool deferred_archive = true);
     std::vector<Half> decode_impl(std::uint32_t layer, std::uint64_t position, const std::vector<float> & query,
                                   const std::vector<float> & keys, const std::vector<float> & values, bool packed,
-                                  const std::vector<Half> * half, const DeviceKeys * device, const DeviceQuery * serial_query,ggml_tensor * device_source);
+                                  const std::vector<Half> * half, const DeviceKeys * device, const DeviceQuery * serial_query,ggml_tensor * device_source,std::vector<std::int32_t> * plan = nullptr);
 };
 } // namespace solid

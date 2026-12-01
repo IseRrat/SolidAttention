@@ -91,9 +91,12 @@ public:
     void stage_ready_batch(const std::vector<SlotLease> & leases,const std::shared_ptr<BlockStage> & stage,
                            const std::function<void()> & before_upload = {});
     // 安装选中 KV 并返回 attention 掩码；同时占用本次计算需要的槽位。
+    // CUDA 紧凑路径改填 compact_plan，返回空掩码。每头依次为 budget 个物理行号、
+    // 有效近期数、有效历史数；缺失位置由设备 mask 屏蔽，填充行不参与计算。
     std::vector<Half> prepare(const std::vector<SlotLease> & host_leases, const std::vector<HeadSelection> & selection,
                               bool deferred_upload = false,const CurrentDeviceKv * current = nullptr,
-                              bool keep_history_in_flight = false,std::uint32_t local_window = 0);
+                              bool keep_history_in_flight = false,std::uint32_t local_window = 0,
+                              std::vector<std::int32_t> * compact_plan = nullptr,std::uint32_t compact_budget = 0);
     // Called only after the backend confirms attention completion. When the
     // compute stream already waited on the upload events, their tickets may be
     // acknowledged before the host retires the transfer records.
