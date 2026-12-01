@@ -29,6 +29,11 @@ struct KvGeometry {
     bool contiguous_planes = false;
     // 仅决定磁盘跨度；capacity_tokens 仍决定有效位置和设备工作区容量。
     std::uint32_t file_capacity_tokens = 0;
+    // [token][head][K,V][dimension]；一个缓存块包含该 token 区间的全部 KV 头。
+    bool head_interleaved = false;
+
+    std::uint32_t cache_heads() const { return head_interleaved ? 1 : heads; }
+    std::uint64_t cache_width() const { return static_cast<std::uint64_t>(dimension) * (head_interleaved ? heads : 1); }
 
     void validate() const;
     std::uint32_t file_capacity() const { return file_capacity_tokens ? file_capacity_tokens : capacity_tokens; }
@@ -48,6 +53,7 @@ struct KvBlock {
     KvLayout layout = KvLayout::separate;
     std::uint32_t dimension = 0;
     std::uint32_t capacity = 0;
+    std::uint32_t heads = 1;
     std::vector<Half> data;
     struct SharedStorage { Half * address; std::size_t elements; std::shared_ptr<void> owner; };
     std::shared_ptr<SharedStorage> shared;
@@ -56,10 +62,10 @@ struct KvBlock {
     std::size_t storage_size() const { return shared ? shared->elements : data.size(); }
     void bind_shared(Half * address, std::size_t elements, std::shared_ptr<void> owner);
     void clear_storage(std::size_t elements);
-    Half * key(std::size_t row);
-    Half * value(std::size_t row);
-    const Half * key(std::size_t row) const;
-    const Half * value(std::size_t row) const;
+    Half * key(std::size_t row, std::uint32_t head = 0);
+    Half * value(std::size_t row, std::uint32_t head = 0);
+    const Half * key(std::size_t row, std::uint32_t head = 0) const;
+    const Half * value(std::size_t row, std::uint32_t head = 0) const;
 };
 
 struct IoStats {
@@ -178,6 +184,8 @@ public:
                    Half * keys, Half * values, std::vector<Half> & scratch) override;
     void read_dense_layer(std::uint32_t layer, std::uint32_t count, std::uint32_t slots, Half * destination,
                           AsyncReader * reader);
+    // 直接读取 token-major 的完整多头 KV，供 Prefill 按原始行格式上传。
+    void read_head_rows(std::uint32_t layer, std::uint64_t first, std::uint32_t count, Half * destination);
     void read_separate_rows(std::uint32_t layer, const std::vector<KvRowRange> & ranges, AsyncReader * reader,
                             std::size_t depth);
     void flush() override;
@@ -188,7 +196,7 @@ public:
     std::uint64_t write_buffer_bytes() const override;
     bool failed() const { return failed_; }
     bool write_buffer_full(std::uint32_t layer) const;
-    // The segments borrow a single packed workspace until all writes finish.
+    // Segments borrow the layer buffer or packing workspace until write completion.
     std::vector<KvWriteSegment> begin_write(std::uint32_t layer);
     void complete_write(std::uint32_t layer, bool success);
     int native_handle() const override { return file_->native_handle(); }

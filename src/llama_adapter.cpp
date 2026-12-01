@@ -1021,8 +1021,9 @@ ggml_tensor * AttentionNode::build(ggml_context * context, ggml_tensor * query, 
         const auto slots = impl_->prefetch->tokens_per_head();
         auto * bank = impl_->prefetch->tensor();
         const auto stride = bank->nb[1];
-        auto * keys = ggml_view_3d(context, bank, g.dimension, slots, g.heads, stride, bank->nb[2], 0);
-        auto * values = ggml_view_3d(context, bank, g.dimension, slots, g.heads, stride, bank->nb[2],
+        const auto head_stride = g.head_interleaved ? 2 * g.dimension * sizeof(Half) : bank->nb[2];
+        auto * keys = ggml_view_3d(context, bank, g.dimension, slots, g.heads, stride, head_stride, 0);
+        auto * values = ggml_view_3d(context, bank, g.dimension, slots, g.heads, stride, head_stride,
             g.layout==KvLayout::interleaved?g.dimension*sizeof(Half):bank->nb[3]);
         auto * mask = ggml_view_3d(context, result, slots, 1, impl_->session.query_heads(), slots * sizeof(Half), slots * sizeof(Half), 0);
         auto * q = query->type == GGML_TYPE_F32 ? query : ggml_cast(context, query, GGML_TYPE_F32);
@@ -1166,6 +1167,8 @@ AttentionAdapter::AttentionAdapter(const llama_model * model, const AttentionCon
                         options.interleaved ? KvLayout::interleaved : KvLayout::separate};
     geometry.contiguous_planes = !options.in_memory && !options.interleaved;
     geometry.file_capacity_tokens = options.session_file_capacity_tokens;
+    geometry.head_interleaved = !options.in_memory && options.gpu_decode && options.infllm_attention &&
+        options.prefetch && options.sparse && options.interleaved && options.fuse_kv_projection;
     impl_->dense_enabled = options.gpu_decode && !options.sparse && !options.fuse_kv_projection && geometry.contiguous_planes;
     if (options.infllm_attention && !options.in_memory && !options.prefetch && !options.interleaved &&
         !options.fuse_kv_projection && options.selection_replay.empty()) {
@@ -1246,7 +1249,7 @@ AttentionAdapter::AttentionAdapter(const llama_model * model, const AttentionCon
     // 默认槽位按两帧预留，避免当前预测读尚未退休时压缩下一层预测工作集。
     const auto slots = options.prefetch_slots_per_head ? base_slots :
         std::min<std::uint64_t>(base_slots * (schedule == ScheduleMode::naive ? 1 : 2), geometry.blocks_per_head());
-    const auto admission=std::max<std::uint64_t>(options.prefetch_queue_depth,static_cast<std::uint64_t>(geometry.heads)*slots*2);
+    const auto admission=std::max<std::uint64_t>(options.prefetch_queue_depth,static_cast<std::uint64_t>(geometry.cache_heads())*slots*2);
     if (options.prefetch && admission>16384) throw std::invalid_argument("prefetch worker admission exceeds 16384 requests");
     impl_->session = std::make_unique<AttentionSession>(std::move(store), hp.n_head(), budget, options.sparse, prefill_tokens,
         options.selection_trace ? trace : std::filesystem::path{},

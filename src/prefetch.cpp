@@ -102,16 +102,17 @@ void SlotTable::unpin(const SlotLease & lease) {
 }
 Prefetcher::Prefetcher(KvStore & store, SparseBudget budget, std::uint32_t per_head,
                        std::unique_ptr<AsyncReader> reader, const std::filesystem::path & trace, bool prefetch_ahead) :
-    store_(store), budget_(budget), slots_(store.geometry().heads, per_head), blocks_(slots_.size()), pending_(slots_.size()),stages_(slots_.size()),
+    store_(store), budget_(budget), slots_(store.geometry().cache_heads(), per_head), blocks_(slots_.size()), pending_(slots_.size()),stages_(slots_.size()),
     upload_order_(slots_.size()),
-    history_(store.geometry().layers, std::vector<std::vector<std::uint64_t>>(store.geometry().heads)), reader_(std::move(reader)),
+    history_(store.geometry().layers, std::vector<std::vector<std::uint64_t>>(store.geometry().cache_heads())), reader_(std::move(reader)),
     store_receipts_(store.geometry().layers), prefetch_ahead_(prefetch_ahead) {
     stats_.ahead_enabled = prefetch_ahead_;
     budget.validate(store.geometry());
+    if (store.geometry().head_interleaved && !budget_.shared_heads) throw std::invalid_argument("packed KV blocks require shared selection across heads");
     if (!reader_) throw std::invalid_argument("prefetch reader is required");
     if (reader_->supports_write() && store_.native_handle() >= 0) disk_ = dynamic_cast<FileKvStore *>(&store_);
     const auto & g = store.geometry();
-    for (auto & block : blocks_) block.data.reserve(static_cast<std::size_t>(g.block_tokens) * 2 * g.dimension);
+    for (auto & block : blocks_) block.data.reserve(static_cast<std::size_t>(g.block_tokens) * 2 * g.cache_width());
     for (const auto & block : blocks_) stats_.host_bytes += block.data.capacity() * sizeof(Half);
     stats_.slots_per_head = per_head;
     if (!trace.empty()) {
@@ -135,7 +136,7 @@ void Prefetcher::bind_shared_blocks(const std::vector<Half *> & addresses,std::s
         std::any_of(addresses.begin(),addresses.end(),[](const auto * p) { return !p; })) {
         throw std::invalid_argument("shared KV binding requires an unused prefetch cache");
     }
-    const auto elements=static_cast<std::size_t>(store_.geometry().block_tokens)*2*store_.geometry().dimension;
+    const auto elements=static_cast<std::size_t>(store_.geometry().block_tokens)*2*store_.geometry().cache_width();
     for (std::size_t i=0;i<blocks_.size();++i) blocks_[i].bind_shared(addresses[i],elements,owner);
     defer_prediction_slots_=defer_prediction_slots;
     stats_.host_bytes=0; // The shared bank is counted by the device transport.
@@ -411,7 +412,7 @@ void Prefetcher::begin(std::uint32_t layer, std::uint64_t position,const std::ve
     layer_ = layer;
     position_ = position;
     std::vector<BlockIdentity> predicted;
-    if (prefetch_ahead_) for (std::uint32_t head = 0; head < g.heads; ++head) {
+    if (prefetch_ahead_) for (std::uint32_t head = 0; head < g.cache_heads(); ++head) {
         std::vector<std::uint64_t> ids;
         const auto add = [&](std::uint64_t id) {
             if (id * g.block_tokens < position && std::find(ids.begin(), ids.end(), id) == ids.end() && ids.size() < slots_.slots_per_head()) ids.push_back(id);
@@ -487,13 +488,16 @@ std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64
     if (layer_ != layer || position_ != position || actual.size() != g.heads || store_.length(layer) != available) {
         throw std::invalid_argument("prefetch resolve identity mismatch");
     }
+    if (g.head_interleaved && !std::all_of(actual.begin()+1, actual.end(), [&](const auto & head) {
+        return head.positions == actual.front().positions;
+    })) throw std::invalid_argument("packed KV blocks require identical positions for every head");
     // Formal correction temporarily replaces read_phase_ with Load. Preserve
     // the active prediction batch so late predicted hits remain Prefetch.
     const auto prediction_phase=read_phase_;
     trace::BatchContext phase(read_phase_, "SSD->CPU Load", layer, position);
     std::vector<BlockWork> by_identity;
     const auto local_first=position+1-std::min<std::uint64_t>(budget_.local,position+1);
-    for (std::uint32_t head = 0; head < g.heads; ++head) {
+    for (std::uint32_t head = 0; head < g.cache_heads(); ++head) {
         const auto & positions = actual[head].positions;
         const bool drop_current = historical && !positions.empty() && positions.back() == position;
         const auto count = positions.size() - static_cast<std::size_t>(drop_current);
@@ -722,7 +726,7 @@ std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64
 void Prefetcher::remember_selection(std::uint32_t layer,std::uint64_t position,const std::vector<HeadSelection> & actual) {
     if (layer_!=layer || position_!=position || actual.size()!=store_.geometry().heads) throw std::invalid_argument("selection history frame mismatch");
     const auto local_first=position+1-std::min<std::uint64_t>(budget_.local,position+1);
-    for (std::size_t head=0;head<actual.size();++head) {
+    for (std::size_t head=0;head<store_.geometry().cache_heads();++head) {
         auto & history=history_[layer][head];
         history.clear();
         for (const auto p:actual[head].positions) if (p>=budget_.initial && p<local_first) {
