@@ -336,7 +336,7 @@ void Prefetcher::retire(const SlotLease & lease,bool flush) {
         if (it->lease == lease) { --pending_[lease.slot]; it = queued_.erase(it); }
         else ++it;
     }
-    for (const auto & pair : requests_) if (pair.second.lease == lease) reader_->cancel(pair.first);
+    for (const auto & pair : requests_) if (pair.second.lease == lease && pair.second.cancellable) reader_->cancel(pair.first);
     if (pending_[lease.slot] == 0) slots_.complete(lease);
     if (flush) reader_->flush();
 }
@@ -389,27 +389,6 @@ void Prefetcher::poll_impl(bool wait,const ReadyBlock & ready,std::size_t max_co
 void Prefetcher::wait_reads() {
     check();
     while (pending_reads()) poll(true);
-}
-void Prefetcher::cancel_prefetch_reads() {
-    check();
-    if (!layer_) return;
-    trace::Range cancel("Cancel unfinished SSD prefetch",*layer_,position_);
-    // 先撤销未入队的预测，避免回收槽位时 pump 再发出旧预测。
-    predictions_.clear();
-    // 已到达的回执代表读盘已经完成，不能取消后重读；只收取当前回执，
-    // 不等待，也不 pump 提交更多预测。最多处理当前在途请求数量。
-    const auto receipts=requests_.size()+(write_batch_?write_batch_->inflight.size():0);
-    if (receipts) poll_impl(false,{},receipts,false);
-    for (std::uint32_t i=0;i<slots_.size();++i) {
-        const auto & slot=slots_.entry(i);
-        if (slot.state==SlotState::loading && slot.identity.layer==*layer_)
-            retire(slots_.lease(i),false);
-    }
-    // 只有完整读好的块仍算预测命中；被取消后重新补读的块属于 Load。
-    prediction_plan_.erase(std::remove_if(prediction_plan_.begin(),prediction_plan_.end(),
-        [&](const BlockIdentity & id) { return !slots_.find(id); }),prediction_plan_.end());
-    // 这里只提交取消，不排空回执。原读请求真正结束前，retiring 槽位仍不可复用。
-    reader_->flush();
 }
 bool Prefetcher::pending_predictions() const {
     if (!predictions_.empty()) return true;
@@ -496,14 +475,14 @@ std::vector<SlotLease> Prefetcher::resolve(std::uint32_t layer, std::uint64_t po
 }
 std::vector<SlotLease> Prefetcher::resolve_history(std::uint32_t layer, std::uint64_t position, const std::vector<HeadSelection> & actual,
                                                 const StagePlan & plan, const ReadyBlock & ready, const StageFactory & factory,
-                                                bool keep_tail, const ReadyBatch & batch, bool admit_before_stage, bool per_completion) {
-    return resolve_impl(layer, position, actual, true, keep_tail, plan, ready, factory, batch, admit_before_stage, per_completion);
+                                                bool keep_tail, const ReadyBatch & batch, bool admit_before_stage, bool per_completion, bool take_over_prefetch) {
+    return resolve_impl(layer, position, actual, true, keep_tail, plan, ready, factory, batch, admit_before_stage, per_completion,take_over_prefetch);
 }
 // 把正式需求和预测结果对齐：保留命中、处理版本变化、补读缺失并通知上传方。
 std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64_t position,
                                             const std::vector<HeadSelection> & actual, bool historical, bool keep_tail,
                                             const StagePlan & plan, const ReadyBlock & ready,const StageFactory & factory,
-                                            const ReadyBatch & batch, bool admit_before_stage, bool per_completion) {
+                                            const ReadyBatch & batch, bool admit_before_stage, bool per_completion, bool take_over_prefetch) {
     check();
     const auto & g = store_.geometry();
     if (per_completion && (!ready || batch)) throw std::invalid_argument("per-completion resolve requires an individual ready callback");
@@ -515,6 +494,22 @@ std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64
     // the active prediction batch so late predicted hits remain Prefetch.
     const auto prediction_phase=read_phase_;
     trace::BatchContext phase(read_phase_, "SSD->CPU Load", layer, position);
+    if (take_over_prefetch) {
+        trace::Range handoff("Prefetch handoff",layer,position);
+        // 只收取已经到达的回执，不等待，也不发出新的预测读取。
+        predictions_.clear();
+        const auto receipts=requests_.size()+(write_batch_?write_batch_->inflight.size():0);
+        if (receipts) poll_impl(false,{},receipts,false);
+        // 在途预测读保持原请求和目的缓冲，不取消、不重读。后续只上传正式选中块。
+        for (auto & item:requests_) if (item.second.predicted) {
+            item.second.predicted=false;
+            item.second.cancellable=false;
+        }
+        for (auto & job:queued_) if (job.predicted) {
+            job.predicted=false;job.cancellable=false;job.phase=read_phase_;
+        }
+        prediction_plan_.clear();
+    }
     std::vector<BlockWork> by_identity;
     const auto local_first=position+1-std::min<std::uint64_t>(budget_.local,position+1);
     for (std::uint32_t head = 0; head < g.heads; ++head) {
@@ -577,6 +572,19 @@ std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64
     std::map<BlockIdentity, SlotLease> admitted;
     bool retired=false;
     bool dispatched=false;
+    const auto retire_unused=[&] {
+        for (std::uint32_t i=0;i<slots_.size();++i) {
+            if (slots_.entry(i).state==SlotState::free || slots_.entry(i).state==SlotState::retiring) continue;
+            const auto lease=slots_.lease(i);
+            const auto & id=lease.identity;
+            const auto match=find_block(id);
+            if (match==by_identity.end() || match->identity.layer!=id.layer || match->identity.head!=id.head || match->identity.block!=id.block) {
+                ++stats_.unused_blocks;retire(lease,false);retired=true;
+            }
+        }
+    };
+    // 先去掉尚未提交的错误预测，避免首次 Load 提交时 pump 又把它们发出去。
+    if (take_over_prefetch) retire_unused();
     if (admit_before_stage) {
         // Submit the first admissible formal read before the bulk hit-promotion
         // work. If its head is full, retire only enough stale predictions to
@@ -618,17 +626,7 @@ std::vector<SlotLease> Prefetcher::resolve_impl(std::uint32_t layer, std::uint64
             break;
         }
     }
-    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
-        const auto lease = slots_.lease(i);
-        if (slots_.entry(i).state==SlotState::free || slots_.entry(i).state==SlotState::retiring) continue;
-        const auto & id=lease.identity;
-        const auto match=find_block(id);
-        if (match==by_identity.end() || match->identity.layer!=id.layer || match->identity.head!=id.head || match->identity.block!=id.block) {
-            ++stats_.unused_blocks;
-            retire(lease,false);
-            retired=true;
-        }
-    }
+    if (!take_over_prefetch) retire_unused();
     // Promote all existing required jobs after the first formal read is in the
     // reader queue; none of these promotions adds a new dependency or wait.
     for (const auto & id:needed) {

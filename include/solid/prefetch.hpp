@@ -76,17 +76,17 @@ public:
     void begin(std::uint32_t layer, std::uint64_t position,const std::vector<BlockIdentity> & retained={});
     std::vector<SlotLease> resolve(std::uint32_t layer, std::uint64_t position, const std::vector<HeadSelection> & actual);
     // 核对正式历史选块；每批读完后通过 ready/batch 回调交给上传方。
+    // take_over_prefetch 复用在途预测读，只交付正式需求，不取消旧读请求。
     std::vector<SlotLease> resolve_history(std::uint32_t layer, std::uint64_t position, const std::vector<HeadSelection> & actual,
                                          const StagePlan & plan = {}, const ReadyBlock & ready = {}, const StageFactory & factory = {},
-                                         bool keep_tail = false, const ReadyBatch & batch = {}, bool admit_before_stage = false, bool per_completion = false);
+                                         bool keep_tail = false, const ReadyBatch & batch = {}, bool admit_before_stage = false, bool per_completion = false,
+                                         bool take_over_prefetch = false);
     // 保存本次真实选择，作为以后该层预取的依据。
     void remember_selection(std::uint32_t layer, std::uint64_t position, const std::vector<HeadSelection> & actual);
     // 收取 SSD 完成回执并推进队列；wait 决定没有结果时是否等待。
     void poll(bool wait = false, const ReadyBlock & ready = {}, std::size_t max_completions = 0);
     // Naive 的批次边界：本批预测读请求全部完成后，调用方才开始上传。
     void wait_reads();
-    // 选块已确定：撤销尚未读完的预测，保留完整的已就绪块；不等待取消回执。
-    void cancel_prefetch_reads();
     const KvBlock & block(const SlotLease & lease) const;
     void pin(const SlotLease & lease) { slots_.pin(lease); }
     void unpin(const SlotLease & lease) { slots_.unpin(lease); }
@@ -110,7 +110,7 @@ public:
     bool pending_predictions() const;
     bool pending_stores() const { return !write_queue_.empty(); }
 private:
-    struct Job { SlotLease lease; KvReadSegment segment; ReadDispatch dispatch; std::shared_ptr<trace::Batch> phase = {}; bool predicted=false; };
+    struct Job { SlotLease lease; KvReadSegment segment; ReadDispatch dispatch; std::shared_ptr<trace::Batch> phase = {}; bool predicted=false; bool cancellable=true; };
     struct ReadRequest : Job { KvReadRequest read; };
     struct ReadStage { SlotLease lease; std::shared_ptr<BlockStage> stage; };
     struct Prediction { BlockIdentity identity; ReadDispatch read; ReadDispatch copy; std::shared_ptr<trace::Batch> phase = {}; };
@@ -169,6 +169,7 @@ private:
     std::vector<SlotLease> resolve_impl(std::uint32_t layer, std::uint64_t position,
                                        const std::vector<HeadSelection> & actual, bool historical, bool keep_tail,
                                        const StagePlan & plan = {}, const ReadyBlock & ready = {}, const StageFactory & factory = {},
-                                       const ReadyBatch & batch = {}, bool admit_before_stage = false, bool per_completion = false);
+                                       const ReadyBatch & batch = {}, bool admit_before_stage = false, bool per_completion = false,
+                                       bool take_over_prefetch = false);
 };
 } // namespace solid

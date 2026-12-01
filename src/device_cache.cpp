@@ -443,6 +443,13 @@ void DeviceCache::prefetch_ready(const std::function<void()> & before_upload,boo
         (void) upload(lease,{},before_upload);
     }
 }
+void DeviceCache::handoff_prefetch() {
+    if (const auto layer=host_.active_layer()) {
+        prefetch_done_layer_=*layer;
+        prefetch_done_position_=host_.active_position();
+    }
+    prefetch_upload_.reset();
+}
 void DeviceCache::finish_prefetch(bool individual) {
     // 与 Load 相同，先发送已就绪块，再按当前回执批次继续上传。
     // 不在读盘前等待旧 H2D，也不等整批 SSD 读完才上传尾部。

@@ -74,6 +74,8 @@ public:
     void prefetch_ready(const std::function<void()> & before_upload = {},bool individual=false);
     // 边收预测读盘回执边推进上传；完整预测集合读完、上传完后才返回。
     void finish_prefetch(bool individual=false);
+    // 正式选块接管上传：停止后续预测上传，保留已经提交的 H2D 及其源缓冲。
+    void handoff_prefetch();
     void reap_transfers();
     void wait_transfers();
     void wait_history_ready();

@@ -599,49 +599,50 @@ void finish_prefetch_streams_tail() {
         cache.finish();host.finish();
     }
 }
-// 取消回执可以先于原读完成；正式补读仍不得覆盖其目的地址。
-void cancel_prediction_at_selection() {
+// 正式选块接管在途读取：不取消、不重读，也不再上传未选中的预测块。
+void handoff_prediction_at_selection() {
     for (const auto layout:{solid::KvLayout::interleaved,solid::KvLayout::separate})
-    for (const auto capacity:{1u,64u}) for (const bool completed_receipts:{false,true}) {
-        const solid::KvGeometry g{1,2,2,1,16,64,layout};
+    for (const auto capacity:{1u,64u}) for (const bool completed_prefetch:{false,true})
+    for (const bool individual:{false,true}) {
+        const solid::KvGeometry g{2,2,2,1,16,64,layout};
         auto file=std::make_unique<File>();auto reader=std::make_unique<Reader>(file.get(),capacity);
-        auto * observe=reader.get();reader->reverse=false;
+        auto * observe=reader.get();reader->reverse=true;
         solid::FileKvStore store(g,std::move(file),32);fill(store,8);
         solid::Prefetcher host(store,{8,1,1,1},8,std::move(reader));
         Transport transport;transport.batch_uploads=true;
         solid::DeviceCache cache(host,g,2,transport);host.begin(0,8);
-        const auto segments=layout==solid::KvLayout::interleaved?1u:2u;
-        for (unsigned i=0;i<segments;++i) host.poll(true);
-        const auto ready=host.ready();
-        require(!ready.empty() && host.pending_predictions(),"cancellation needs ready and unfinished predictions");
-        const auto completed=observe->stats().completed_reads;
-        const auto submitted=observe->submitted.size();
-        observe->auto_complete=completed_receipts;
-        observe->before_wait=[] { require(false,"prediction cancellation blocked waiting for SSD"); };
-        host.cancel_prefetch_reads();
-        observe->auto_complete=false;observe->before_wait={};
-        require(observe->submitted.size()==submitted,"cancelling predictions submitted new predictions");
-        if (!completed_receipts) require(observe->stats().completed_reads==completed && observe->stats().cancel_requests>0,
-                "cancellation waited for an unfinished read");
-        else {
-            require(observe->stats().completed_reads>completed,"cancellation ignored already-arrived read completions");
-            // 分离布局且队列深度1时，可能只完成下一块的K，V尚未提交。
-            if (layout==solid::KvLayout::interleaved || capacity>1)
-                require(host.ready().size()>ready.size(),"cancellation discarded an already-completed KV block");
-        }
-        require(!host.pending_predictions(),"unfinished predictions survived selection");
-        for (const auto & lease:ready) require(host.find(lease.identity)==lease,"cancellation discarded a completed prediction");
-        cache.prefetch_ready();
-        const std::vector<solid::HeadSelection> actual(2,solid::HeadSelection{{0,1,2,4,5,6,7,8},{}});
+        if (completed_prefetch) cache.finish_prefetch(individual);
+        else {host.poll(true);cache.prefetch_ready({},individual);}
+        const std::vector<solid::HeadSelection> actual{{{0,2,6,7,8},{}},{{0,2,4,8},{}}};
+        const auto cancels=observe->stats().cancel_requests;
+        cache.handoff_prefetch();
+        const auto deliver=[&](const std::vector<solid::SlotLease> & batch) {
+            for (const auto & lease:batch) {
+                const auto & selected=actual[lease.identity.head].positions;
+                require(std::any_of(selected.begin(),selected.end(),[&](auto p) {
+                    return p<8 && p/g.block_tokens==lease.identity.block;
+                }),"handoff uploaded an unselected predicted block");
+            }
+            if (individual) for (const auto & lease:batch) cache.stage_ready_completion(lease);
+            else cache.stage_ready_batch(batch,{});
+        };
         const auto leases=host.resolve_history(0,8,actual,[&](const auto & ids) {cache.begin_stage(ids);},
-            {},{},false,[&](const auto & batch) {cache.stage_ready_batch(batch,{});},true);
+            individual?solid::Prefetcher::ReadyBlock{[&](const auto & lease) {deliver({lease});}}:solid::Prefetcher::ReadyBlock{},
+            {},false,individual?solid::Prefetcher::ReadyBatch{}:solid::Prefetcher::ReadyBatch{deliver},true,individual,true);
         cache.wait_transfers();
+        require(observe->stats().cancel_requests==cancels,"handoff cancelled an SSD prefetch read");
+        std::map<std::uint64_t,unsigned> reads;
+        for (const auto & read:observe->submitted) require(++reads[read.offset]==1,"handoff reread an in-flight predicted KV block");
         for (const auto & lease:leases) {
             solid::KvBlock expected;store.read(0,lease.identity.head,lease.identity.block,expected);
             const auto device=cache.find(lease.identity);
-            require(device && transport.memory.at(device->slot)==expected.data,"cancel/reload changed KV payload");
+            require(device && transport.memory.at(device->slot)==expected.data,"handoff changed selected KV payload");
             host.unpin(lease);
         }
+        require(!cache.find({0,1,3,2}),"unselected prediction remained in GPU after handoff");
+        // 下一层开始时，在途旧预测也只能等原回执后回收，不再发送取消。
+        host.begin(1,8);host.wait_reads();
+        require(observe->stats().cancel_requests==cancels,"next layer cancelled a handed-off SSD read");
         cache.finish();host.finish();
     }
 }
@@ -652,7 +653,7 @@ int main() {
         for (const auto layout:{solid::KvLayout::separate,solid::KvLayout::interleaved}) for (const auto capacity:{1u,64u}) selected_first(layout,capacity);
         streaming(false); streaming(true);
         for (const auto layout:{solid::KvLayout::separate,solid::KvLayout::interleaved}) { completion_delivery(layout,false); completion_delivery(layout,true); }
-        late_prediction_hit_remains_prefetch(); finish_prefetch_streams_tail(); cancel_prediction_at_selection();
+        late_prediction_hit_remains_prefetch(); finish_prefetch_streams_tail(); handoff_prediction_at_selection();
         shared_prediction_admission(3); shared_prediction_admission(4);
         std::cout << "prefetch, correction, cancellation races, versions, host/device leases and stable slots passed\n";
         return 0;

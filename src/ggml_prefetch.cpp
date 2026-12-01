@@ -1175,9 +1175,8 @@ void GgmlPrefetch::select_impl(std::uint32_t layer, std::uint64_t position, cons
         }
         auto & host = impl_->session.prefetcher();
         if (impl_->mode==ScheduleMode::sync_reuse) {
-            // optm：正式选块后取消未完成预测，不再等待完整 Prefetch 批次。
-            host.cancel_prefetch_reads();
-            impl_->device.prefetch_ready({},impl_->per_completion_uploads);
+            // optm：选块后只停止预测上传；SSD 在途读取由正式 Load 接管。
+            impl_->device.handoff_prefetch();
         } else impl_->device.finish_prefetch(impl_->per_completion_uploads);
         work->dag.start(miss_read, impl_->trace.now());
         const bool admit_before_stage = work->deferred_archive && !impl_->transport.aliases_host_slots();
@@ -1196,7 +1195,7 @@ void GgmlPrefetch::select_impl(std::uint32_t layer, std::uint64_t position, cons
             }, work->deferred_archive,impl_->per_completion_uploads ? Prefetcher::ReadyBatch{} : Prefetcher::ReadyBatch{[&](const std::vector<SlotLease> & ready) {
                 if (!copying) { work->dag.start(history_h2d,impl_->trace.now()); copying=true; }
                 impl_->device.stage_ready_batch(ready,work->blocks);
-            }}, admit_before_stage,impl_->per_completion_uploads);
+            }}, admit_before_stage,impl_->per_completion_uploads,impl_->mode==ScheduleMode::sync_reuse);
         if (work->deferred_archive) work->history = std::move(leases);
         else for (const auto & lease : leases) host.unpin(lease);
         work->dag.complete(miss_read, impl_->trace.now());
