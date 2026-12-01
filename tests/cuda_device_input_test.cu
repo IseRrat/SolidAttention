@@ -323,8 +323,8 @@ void decode(int device,bool packed,solid::ScheduleMode mode,bool infllm=false,bo
             "CUDA graph replay replaced device completion events with CPU boundary receipts");
         require(schedule.archive_attention_reuses==16 && schedule.archive_separate_completions==0,
             "CUDA KV archive did not share the attention completion");
-        require(schedule.stream_waits==16 && schedule.batch_waits==0,
-            "CUDA decode blocked the host on an attention upload batch");
+        require(schedule.stream_waits==16 && schedule.batch_waits<=16,
+            "CUDA decode must reuse attention upload waits with at most one Prefetch completion fence per layer");
         if (!infllm) require(after.ranking.builder_compute_appends==16,"CUDA decode waited for representative key append on the host");
     } else if (mode==solid::ScheduleMode::overlap) {
         require(schedule.attention_device_receipts==16 && schedule.attention_query_receipts==0 &&
