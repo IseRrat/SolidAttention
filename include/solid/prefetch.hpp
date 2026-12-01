@@ -159,6 +159,7 @@ private:
     void read_complete(const SlotLease & lease,const char * proof);
     bool selected(std::uint64_t block) const;
     void retire(const SlotLease & lease,bool flush=true);
+    void poll_impl(bool wait, const ReadyBlock & ready, std::size_t max_completions, bool dispatch);
     void pump();
     void pump_reads();
     void pump_predictions();

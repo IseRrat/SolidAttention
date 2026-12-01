@@ -602,7 +602,7 @@ void finish_prefetch_streams_tail() {
 // 取消回执可以先于原读完成；正式补读仍不得覆盖其目的地址。
 void cancel_prediction_at_selection() {
     for (const auto layout:{solid::KvLayout::interleaved,solid::KvLayout::separate})
-    for (const auto capacity:{1u,64u}) {
+    for (const auto capacity:{1u,64u}) for (const bool completed_receipts:{false,true}) {
         const solid::KvGeometry g{1,2,2,1,16,64,layout};
         auto file=std::make_unique<File>();auto reader=std::make_unique<Reader>(file.get(),capacity);
         auto * observe=reader.get();reader->reverse=false;
@@ -616,10 +616,20 @@ void cancel_prediction_at_selection() {
         require(!ready.empty() && host.pending_predictions(),"cancellation needs ready and unfinished predictions");
         const auto completed=observe->stats().completed_reads;
         const auto submitted=observe->submitted.size();
+        observe->auto_complete=completed_receipts;
+        observe->before_wait=[] { require(false,"prediction cancellation blocked waiting for SSD"); };
         host.cancel_prefetch_reads();
-        require(observe->stats().completed_reads==completed && observe->submitted.size()==submitted,
-                "cancelling predictions waited or submitted new predictions");
-        require(observe->stats().cancel_requests>0 && !host.pending_predictions(),"unfinished predictions survived selection");
+        observe->auto_complete=false;observe->before_wait={};
+        require(observe->submitted.size()==submitted,"cancelling predictions submitted new predictions");
+        if (!completed_receipts) require(observe->stats().completed_reads==completed && observe->stats().cancel_requests>0,
+                "cancellation waited for an unfinished read");
+        else {
+            require(observe->stats().completed_reads>completed,"cancellation ignored already-arrived read completions");
+            // 分离布局且队列深度1时，可能只完成下一块的K，V尚未提交。
+            if (layout==solid::KvLayout::interleaved || capacity>1)
+                require(host.ready().size()>ready.size(),"cancellation discarded an already-completed KV block");
+        }
+        require(!host.pending_predictions(),"unfinished predictions survived selection");
         for (const auto & lease:ready) require(host.find(lease.identity)==lease,"cancellation discarded a completed prediction");
         cache.prefetch_ready();
         const std::vector<solid::HeadSelection> actual(2,solid::HeadSelection{{0,1,2,4,5,6,7,8},{}});

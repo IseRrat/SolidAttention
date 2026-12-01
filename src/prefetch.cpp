@@ -341,15 +341,18 @@ void Prefetcher::retire(const SlotLease & lease,bool flush) {
     if (flush) reader_->flush();
 }
 void Prefetcher::poll(bool wait,const ReadyBlock & ready,std::size_t max_completions) {
+    poll_impl(wait,ready,max_completions,true);
+}
+void Prefetcher::poll_impl(bool wait,const ReadyBlock & ready,std::size_t max_completions,bool dispatch) {
     reader_->acknowledge_notifications();
-    pump();
+    if (dispatch) pump();
     ReadCompletion completion{};
     bool first = true;
     std::size_t completed = 0;
     while ((!max_completions || completed < max_completions) && reader_->poll(completion, wait && first)) {
         first = false;
         ++completed;
-        if (complete_store(completion)) { pump(); continue; }
+        if (complete_store(completion)) { if (dispatch) pump(); continue; }
         const auto found = requests_.find(completion.id);
         if (found == requests_.end()) { ++stats_.stale_completions; continue; }
         const auto job = std::move(found->second);
@@ -380,7 +383,7 @@ void Prefetcher::poll(bool wait,const ReadyBlock & ready,std::size_t max_complet
                 slots_.unpin(job.lease);
             }
         }
-        pump();
+        if (dispatch) pump();
     }
 }
 void Prefetcher::wait_reads() {
@@ -393,6 +396,10 @@ void Prefetcher::cancel_prefetch_reads() {
     trace::Range cancel("Cancel unfinished SSD prefetch",*layer_,position_);
     // 先撤销未入队的预测，避免回收槽位时 pump 再发出旧预测。
     predictions_.clear();
+    // 已到达的回执代表读盘已经完成，不能取消后重读；只收取当前回执，
+    // 不等待，也不 pump 提交更多预测。最多处理当前在途请求数量。
+    const auto receipts=requests_.size()+(write_batch_?write_batch_->inflight.size():0);
+    if (receipts) poll_impl(false,{},receipts,false);
     for (std::uint32_t i=0;i<slots_.size();++i) {
         const auto & slot=slots_.entry(i);
         if (slot.state==SlotState::loading && slot.identity.layer==*layer_)
