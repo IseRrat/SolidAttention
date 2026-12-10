@@ -30,7 +30,7 @@ struct KvGeometry {
     bool contiguous_planes = false;
     // 仅决定磁盘跨度；capacity_tokens 仍决定有效位置和设备工作区容量。
     std::uint32_t file_capacity_tokens = 0;
-    // [token][head][K,V][dimension]；一个缓存块包含该 token 区间的全部 KV 头。
+    // 一个缓存块包含全部 KV 头；交织为 [token][head][K,V][D]，分离为 [K/V][token][head][D]。
     bool head_interleaved = false;
 
     std::uint32_t cache_heads() const { return head_interleaved ? 1 : heads; }

@@ -133,6 +133,46 @@ void shared_packed_reads() {
     for(std::uint32_t t=0;t<4;++t) { const auto expected=token(4+t);
         require(std::equal(expected.begin(),expected.end(),memory->begin()+t*width),"prefix extension damaged existing KV"); }
 }
+// 两种布局都按整头读块，只让 K/V 的交织改变请求数量。
+void grouped_layout_pair() {
+    for (const auto heads:{4u,8u}) {
+        std::uint64_t bytes=0;
+        for (const auto layout:{solid::KvLayout::interleaved,solid::KvLayout::separate}) {
+            solid::KvGeometry g{1,heads,128,32,96,4096,layout};g.head_interleaved=true;
+            auto file=std::make_unique<File>();auto * backing=file.get();
+            const auto width=2*heads*128;
+            solid::FileKvStore store(g,std::move(file),4*width*sizeof(solid::Half));
+            const auto token=[&](unsigned p) {std::vector<solid::Half> v(width);
+                for(unsigned i=0;i<width;++i)v[i]=static_cast<solid::Half>(p*197+i);return v;};
+            for(unsigned p=0;p<35;++p)store.append_interleaved(0,p,token(p));
+            solid::KvBlock block;
+            auto memory=std::make_shared<std::vector<solid::Half>>(32*width,0x7fff);
+            block.bind_shared(memory->data(),memory->size(),memory);
+            for(unsigned b=0;b<2;++b) {
+                auto reads=store.plan_read(0,0,b,block);
+                require(reads.size()==(b?0:layout==solid::KvLayout::interleaved?1:2),"grouped K/V request count");
+                for(auto r:reads)backing->read_at(reinterpret_cast<unsigned char *>(block.storage())+r.buffer_offset,r.bytes,r.file_offset);
+                for(unsigned t=0;t<block.valid_tokens;++t)for(unsigned h=0;h<heads;++h) {
+                    auto v=token(b*32+t);
+                    require(std::equal(v.begin()+h*256,v.begin()+h*256+128,block.key(t,h)),"grouped K row mismatch");
+                    require(std::equal(v.begin()+h*256+128,v.begin()+(h+1)*256,block.value(t,h)),"grouped V row mismatch");
+                }
+                for(unsigned t=block.valid_tokens;t<32;++t)for(unsigned h=0;h<heads;++h)
+                    require(block.key(t,h)[0]==0 && block.value(t,h)[0]==0,"grouped plane padding");
+            }
+            store.append_interleaved(0,35,token(35));
+            auto reads=store.plan_read(0,0,1,block,3);
+            for(auto r:reads)backing->read_at(reinterpret_cast<unsigned char *>(block.storage())+r.buffer_offset,r.bytes,r.file_offset);
+            require(block.key(3,heads-1)[0]==token(35)[(heads-1)*256],"grouped read prefix extension");
+            std::vector<solid::Half> rows(4*width);
+            store.read_head_rows(0,31,4,rows.data());
+            for(unsigned t=0;t<4;++t) {const auto expected=token(31+t);
+                require(std::equal(expected.begin(),expected.end(),rows.begin()+t*width),"grouped prefill row order");}
+            if(layout==solid::KvLayout::interleaved)bytes=g.file_bytes();
+            else require(bytes==g.file_bytes(),"grouped layout changed reserved file size");
+        }
+    }
+}
 }
 int main() {
     try {
@@ -142,6 +182,7 @@ int main() {
         require(separate.write_requests == 2 * interleaved.write_requests && separate.write_bytes == interleaved.write_bytes, "write request consolidation");
         contiguous_plane_reads();
         shared_packed_reads();
+        grouped_layout_pair();
         std::cout << "interleaved payload, aligned offsets, tail and request accounting checks passed\n";
         return 0;
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }

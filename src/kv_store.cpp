@@ -268,7 +268,7 @@ void KvGeometry::validate() const {
         alignment == 0 || alignment > header_bytes || (alignment & (alignment - 1)) != 0 ||
         (layout != KvLayout::separate && layout != KvLayout::interleaved) ||
         (contiguous_planes && layout != KvLayout::separate) || file_capacity() < capacity_tokens ||
-        (head_interleaved && (layout != KvLayout::interleaved || contiguous_planes))) {
+        (head_interleaved && contiguous_planes)) {
         throw std::invalid_argument("invalid KV geometry");
     }
     (void) file_bytes();
@@ -282,12 +282,12 @@ std::uint64_t KvGeometry::file_blocks_per_head() const {
     return (static_cast<std::uint64_t>(file_capacity()) + block_tokens - 1) / block_tokens;
 }
 std::uint64_t KvGeometry::plane_bytes() const {
-    return product(product(block_tokens, dimension), sizeof(Half));
+    return product(product(block_tokens, cache_width()), sizeof(Half));
 }
 std::uint64_t KvGeometry::slot_bytes() const {
     if (alignment == 0) throw std::invalid_argument("alignment must be positive");
     return layout == KvLayout::separate ? product(2, align_up(plane_bytes(), alignment)) :
-        align_up(product(product(2, plane_bytes()), head_interleaved ? heads : 1), alignment);
+        align_up(product(2, plane_bytes()), alignment);
 }
 std::uint64_t KvGeometry::value_offset() const {
     return align_up(contiguous_planes ? product(product(file_capacity(), token_width()), sizeof(Half)) : plane_bytes(), alignment);
@@ -352,7 +352,8 @@ std::vector<KvReadSegment> KvStore::plan_read(std::uint32_t layer, std::uint32_t
     return {};
 }
 Half * KvBlock::key(std::size_t row, std::uint32_t head) {
-    return storage() + row * dimension * heads * (layout == KvLayout::interleaved ? 2 : 1) + head * 2 * dimension;
+    const auto step = layout == KvLayout::interleaved ? 2 : 1;
+    return storage() + row * dimension * heads * step + head * step * dimension;
 }
 void KvBlock::bind_shared(Half * address, std::size_t elements, std::shared_ptr<void> owner) {
     if (!address || !elements || !owner) throw std::invalid_argument("shared KV storage requires an address and owner");
@@ -366,7 +367,7 @@ void KvBlock::clear_storage(std::size_t elements) {
     } else data.assign(elements,0);
 }
 Half * KvBlock::value(std::size_t row, std::uint32_t head) {
-    return key(row, head) + (layout == KvLayout::interleaved ? dimension : static_cast<std::size_t>(capacity) * dimension);
+    return key(row, head) + (layout == KvLayout::interleaved ? dimension : static_cast<std::size_t>(capacity) * dimension * heads);
 }
 const Half * KvBlock::key(std::size_t row, std::uint32_t head) const { return const_cast<KvBlock *>(this)->key(row, head); }
 const Half * KvBlock::value(std::size_t row, std::uint32_t head) const { return const_cast<KvBlock *>(this)->value(row, head); }
@@ -406,8 +407,10 @@ void KvStore::prepare_block(std::uint32_t layer, std::uint32_t head, std::uint64
         if(result.shared->elements!=elements) throw std::invalid_argument("shared KV storage shape mismatch");
         // Solid 的读盘/待写 KV 会覆盖全部有效 token；无需先在 CPU 把这些字节清零。
         // 只清最后一个不完整块的 padding，仍由原完成事件保护读盘和 GPU 消费。
-        const auto used=static_cast<std::size_t>(result.valid_tokens)*2*geometry_.cache_width();
-        std::fill_n(result.storage()+used,elements-used,Half{0});
+        const auto planes=geometry_.layout==KvLayout::interleaved?1u:2u;
+        const auto used=static_cast<std::size_t>(result.valid_tokens)*2*geometry_.cache_width()/planes;
+        for (unsigned p=0;p<planes;++p)
+            std::fill_n(result.storage()+p*elements/planes+used,elements/planes-used,Half{0});
     } else result.clear_storage(elements);
 }
 MemoryKvStore::MemoryKvStore(KvGeometry geometry) : KvStore(geometry), data_(geometry.layers), lengths_(geometry.layers, 0) {
@@ -423,16 +426,17 @@ void MemoryKvStore::append_interleaved(std::uint32_t layer, std::uint64_t positi
 }
 void MemoryKvStore::read(std::uint32_t layer, std::uint32_t head, std::uint64_t block, KvBlock & result) {
     prepare_block(layer, head, block, length(layer), result);
-    if (geometry_.head_interleaved) {
+    if (geometry_.head_interleaved && geometry_.layout==KvLayout::interleaved) {
         const auto width = 2 * geometry_.cache_width();
         std::copy_n(data_[layer].data() + result.first_position * width, result.valid_tokens * width, result.storage());
         return;
     }
-    for (std::uint32_t i = 0; i < result.valid_tokens; ++i) {
-        const auto source = ((result.first_position + i) * geometry_.heads + head) * 2 * geometry_.dimension;
-        std::copy_n(data_[layer].data() + source, geometry_.dimension, result.key(i));
-        std::copy_n(data_[layer].data() + source + geometry_.dimension, geometry_.dimension, result.value(i));
-    }
+    for (std::uint32_t i = 0; i < result.valid_tokens; ++i)
+        for (std::uint32_t h=0;h<result.heads;++h) {
+            const auto source = ((result.first_position + i) * geometry_.heads + head+h) * 2 * geometry_.dimension;
+            std::copy_n(data_[layer].data() + source, geometry_.dimension, result.key(i,h));
+            std::copy_n(data_[layer].data() + source + geometry_.dimension, geometry_.dimension, result.value(i,h));
+        }
 }
 std::uint64_t MemoryKvStore::length(std::uint32_t layer) const { return lengths_.at(layer); }
 std::uint64_t MemoryKvStore::resident_bytes() const {
@@ -448,7 +452,7 @@ FileKvStore::FileKvStore(KvGeometry geometry, std::unique_ptr<RandomAccessFile> 
     const std::uint16_t endian = 1;
     if (*reinterpret_cast<const unsigned char *>(&endian) != 1) throw std::invalid_argument("KV v1 requires little-endian storage");
     for (auto & pending : pending_) pending.values.reserve(pending_tokens_ * token_elements_);
-    if (!geometry_.head_interleaved) scratch_.reserve(pending_tokens_ * token_elements_);
+    if (!geometry_.head_interleaved || geometry_.layout==KvLayout::separate) scratch_.reserve(pending_tokens_ * token_elements_);
     file_->resize(geometry.file_bytes());
     std::array<unsigned char, header_bytes> header{};
     std::memcpy(header.data(), "SOLIDKV1", 8);
@@ -520,7 +524,7 @@ std::vector<KvWriteSegment> FileKvStore::begin_write(std::uint32_t layer) {
     if (pending.values.empty()) throw std::logic_error("cannot start an empty KV write");
     const auto count = pending.values.size() / token_elements_;
     const auto dimension = geometry_.dimension;
-    if (!geometry_.head_interleaved) scratch_.resize(pending.values.size());
+    if (!geometry_.head_interleaved || geometry_.layout==KvLayout::separate) scratch_.resize(pending.values.size());
     std::vector<KvWriteSegment> segments;
     auto * packed = scratch_.data();
     if (geometry_.contiguous_planes) {
@@ -546,6 +550,21 @@ std::vector<KvWriteSegment> FileKvStore::begin_write(std::uint32_t layer) {
         const auto in_block = position % geometry_.block_tokens;
         const auto take = std::min<std::size_t>(count - first, geometry_.block_tokens - in_block);
         if (geometry_.head_interleaved) {
+            if (geometry_.layout==KvLayout::separate) {
+                const auto width=geometry_.token_width();
+                for (std::size_t row=0;row<take;++row) for (std::uint32_t h=0;h<geometry_.heads;++h) {
+                    const auto * source=pending.values.data()+(first+row)*token_elements_+h*2*dimension;
+                    std::copy_n(source,dimension,packed+row*width+h*dimension);
+                    std::copy_n(source+dimension,dimension,packed+take*width+row*width+h*dimension);
+                }
+                const auto offset=geometry_.block_offset(layer,0,position/geometry_.block_tokens)+in_block*width*sizeof(Half);
+                const auto bytes=take*width*sizeof(Half);
+                segments.push_back({offset,packed,bytes});
+                segments.push_back({offset+geometry_.value_offset(),packed+take*width,bytes});
+                packed+=2*take*width;
+                first+=take;
+                continue;
+            }
             // pending 已经是 [token][head][K,V]，直接写回，不做逐头重新拼装。
             segments.push_back({geometry_.block_offset(layer, 0, position / geometry_.block_tokens) +
                 in_block * token_elements_ * sizeof(Half), pending.values.data() + first * token_elements_,
@@ -643,6 +662,21 @@ void FileKvStore::read_head_rows(std::uint32_t layer, std::uint64_t first, std::
     const auto size=length(layer);
     if (!g.head_interleaved || !destination || first>size || count>size-first)
         throw std::invalid_argument("grouped KV row range");
+    if (g.layout==KvLayout::separate) {
+        KvBlock block;
+        for (std::uint32_t done=0;done<count;) {
+            const auto p=first+done;
+            read(layer,0,p/g.block_tokens,block);
+            const auto take=std::min<std::uint32_t>(count-done,block.valid_tokens-p%g.block_tokens);
+            for (std::uint32_t i=0;i<take;++i) for (std::uint32_t h=0;h<g.heads;++h) {
+                auto * target=destination+(done+i)*token_elements_+h*2*g.dimension;
+                std::copy_n(block.key(p%g.block_tokens+i,h),g.dimension,target);
+                std::copy_n(block.value(p%g.block_tokens+i,h),g.dimension,target+g.dimension);
+            }
+            done+=take;
+        }
+        return;
+    }
     const auto committed=committed_[layer]>first?std::min<std::uint64_t>(count, committed_[layer]-first):0;
     for (std::size_t done=0; done<committed;) {
         const auto position=first+done;
@@ -745,13 +779,13 @@ std::vector<KvReadSegment> FileKvStore::plan_read(std::uint32_t layer, std::uint
         result.version = result.valid_tokens;
     }
     std::vector<KvReadSegment> segments;
-    const auto dimension = geometry_.dimension;
+    const auto dimension = geometry_.cache_width();
     const auto offset = geometry_.block_offset(layer, head, block);
     const auto committed = committed_[layer] <= result.first_position ? 0 :
         std::min<std::uint64_t>(result.valid_tokens, committed_[layer] - result.first_position);
     if (committed > prefix) {
         const auto bytes = (committed - prefix) * dimension * sizeof(Half);
-        if (geometry_.head_interleaved) {
+        if (geometry_.head_interleaved && geometry_.layout==KvLayout::interleaved) {
             segments.push_back({offset + prefix * token_elements_ * sizeof(Half), prefix * token_elements_ * sizeof(Half),
                 static_cast<std::size_t>((committed-prefix)*token_elements_*sizeof(Half))});
         } else if (geometry_.layout == KvLayout::separate) {
@@ -764,12 +798,13 @@ std::vector<KvReadSegment> FileKvStore::plan_read(std::uint32_t layer, std::uint
     }
     const auto & pending = pending_[layer];
     for (auto i = static_cast<std::uint32_t>(std::max<std::uint64_t>(committed, prefix)); i < result.valid_tokens; ++i) {
-        const auto source = (result.first_position + i - pending.first) * token_elements_ + head * 2 * dimension;
+        const auto source = (result.first_position + i - pending.first) * token_elements_ + head * 2 * geometry_.dimension;
         if (source + 2 * dimension > pending.values.size()) throw std::logic_error("KV dirty range mismatch");
-        if (geometry_.head_interleaved) std::copy_n(pending.values.data()+source, token_elements_, result.key(i));
-        else {
-            std::copy_n(pending.values.data() + source, dimension, result.key(i));
-            std::copy_n(pending.values.data() + source + dimension, dimension, result.value(i));
+        if (geometry_.head_interleaved && geometry_.layout==KvLayout::interleaved) std::copy_n(pending.values.data()+source, token_elements_, result.key(i));
+        else for (std::uint32_t h=0;h<result.heads;++h) {
+            const auto * row=pending.values.data()+source+h*2*geometry_.dimension;
+            std::copy_n(row, geometry_.dimension, result.key(i,h));
+            std::copy_n(row+geometry_.dimension, geometry_.dimension, result.value(i,h));
         }
     }
     return segments;

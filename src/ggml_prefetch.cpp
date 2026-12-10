@@ -5,6 +5,7 @@
 #include "ggml-alloc.h"
 #ifdef SOLID_HAVE_CUDA_SELECTION
 #include "ggml-cuda.h"
+#include <cuda_runtime_api.h>
 #endif
 #ifdef SOLID_HAVE_SYCL
 #include "ggml-sycl.h"
@@ -88,7 +89,7 @@ public:
         if (!context_) throw std::runtime_error("device cache metadata allocation");
         tensor_ = geometry.layout == KvLayout::interleaved ?
             ggml_new_tensor_3d(context_.get(), GGML_TYPE_F16, 2 * geometry.cache_width(), tokens, geometry.cache_heads()) :
-            ggml_new_tensor_4d(context_.get(), GGML_TYPE_F16, geometry.dimension, tokens, geometry.heads, 2);
+            ggml_new_tensor_4d(context_.get(), GGML_TYPE_F16, geometry.cache_width(), tokens, geometry.cache_heads(), 2);
         ggml_set_name(tensor_, "solid_prefetch_device_slots");
 #ifdef SOLID_HAVE_SYCL
         if (ggml_backend_is_sycl(backend)) {
@@ -345,8 +346,9 @@ public:
         auto * device=ggml_backend_get_device(copy_backend_);
         auto * event=device?ggml_backend_event_new(device):nullptr;
         try {
-            auto rows=std::make_unique<std::array<RowCopy,2>>();
-            for (std::size_t plane=0;plane<planes();++plane) {
+            const bool grouped_planes=geometry_.head_interleaved && planes()==2;
+            auto rows=grouped_planes?nullptr:std::make_unique<std::array<RowCopy,2>>();
+            for (std::size_t plane=0;rows && plane<planes();++plane) {
                 (*rows)[plane].source=row_tensor(*current_source_,const_cast<unsigned char *>(current_row)+plane*row_bytes);
                 (*rows)[plane].target=row_tensor(*tensor_,static_cast<unsigned char *>(tensor_->data)+slot_offset(slot,plane)+row*row_bytes);
             }
@@ -357,7 +359,23 @@ public:
                 if (prefix_bytes)
                     ggml_backend_tensor_set_async(copy_backend_,tensor_,prefix_source(plane),slot_offset(slot,plane)+prefix_offset,prefix_bytes);
                 // Separate K/V use two views covered by the same completion.
-                ggml_backend_tensor_copy_async(copy_backend_,copy_backend_,&(*record.row)[plane].source,&(*record.row)[plane].target);
+                if (grouped_planes) {
+                    auto * target=static_cast<unsigned char *>(tensor_->data)+slot_offset(slot,plane)+row*row_bytes;
+                    const auto width=geometry_.dimension*sizeof(Half);
+                    const auto * source=current_row+plane*width;
+#ifdef SOLID_HAVE_CUDA_SELECTION
+                    if (cuda_device_>=0) {
+                        auto status=cudaSetDevice(cuda_device_);
+                        if (status==cudaSuccess) status=cudaMemcpy2DAsync(target,width,source,2*width,width,geometry_.heads,
+                            cudaMemcpyDeviceToDevice,static_cast<cudaStream_t>(solid_cuda_queue(copy_backend_)));
+                        if (status!=cudaSuccess) throw std::runtime_error(std::string("copy grouped current KV plane: ")+cudaGetErrorString(status));
+                    } else
+#endif
+                    if (current_memory()==DeviceMemory::host_emulator) {
+                        for (std::uint32_t h=0;h<geometry_.heads;++h)
+                            std::memcpy(target+h*width,source+h*2*width,width);
+                    } else throw std::runtime_error("grouped separate current KV requires CUDA or host memory");
+                } else ggml_backend_tensor_copy_async(copy_backend_,copy_backend_,&(*record.row)[plane].source,&(*record.row)[plane].target);
             }
 
             if (event) ggml_backend_event_record(event,copy_backend_);
@@ -656,7 +674,7 @@ std::vector<TaskSpec> layer_task_specs(ScheduleMode mode,bool archive,bool singl
         {"kv_d2h_ready",TaskResource::d2h,{kv_projection},1},
         {"miss_read_and_reconcile",TaskResource::ssd,{select_task},1},
         {"history_h2d",TaskResource::h2d,
-            serial || mode==ScheduleMode::sync_reuse?std::vector<std::uint32_t>{miss_read}:std::vector<std::uint32_t>{select_task},1},
+            {miss_read},1},
         {serial?"append_and_selection":"append_current_kv",TaskResource::host,
             serial?std::vector<std::uint32_t>{kv_d2h}:std::vector<std::uint32_t>{kv_d2h,select_task},1},
         {"current_h2d",TaskResource::h2d,{append},1},
@@ -1183,11 +1201,10 @@ void GgmlPrefetch::select_impl(std::uint32_t layer, std::uint64_t position, cons
         // 下一层预测会切换活动帧；当前选择历史必须在切换前落盘。
         if (work->deferred_archive) host.remember_selection(work->layer,work->position,work->selection);
         bool copying=false;
-        const bool serial_load=impl_->mode==ScheduleMode::sync_reuse;
         const auto begin_copy=[&] {
-            // serial_load 的回调只会在所有正式读完成后触发，和 DAG 的新增边一致。
+            // OL/SR 都等整批正式读完成，再提交 Load 上传。
             if (!copying) {
-                if (serial_load) work->dag.complete(miss_read,impl_->trace.now(),"all_formal_reads_complete");
+                work->dag.complete(miss_read,impl_->trace.now(),"all_formal_reads_complete");
                 work->dag.start(history_h2d,impl_->trace.now());
                 copying=true;
             }
@@ -1204,10 +1221,10 @@ void GgmlPrefetch::select_impl(std::uint32_t layer, std::uint64_t position, cons
             }, work->deferred_archive,impl_->per_completion_uploads ? Prefetcher::ReadyBatch{} : Prefetcher::ReadyBatch{[&](const std::vector<SlotLease> & ready) {
                 begin_copy();
                 impl_->device.stage_ready_batch(ready,work->blocks);
-            }}, admit_before_stage,impl_->per_completion_uploads,serial_load);
+            }}, admit_before_stage,impl_->per_completion_uploads,true);
         if (work->deferred_archive) work->history = std::move(leases);
         else for (const auto & lease : leases) host.unpin(lease);
-        if (!serial_load || !copying) work->dag.complete(miss_read, impl_->trace.now());
+        if (!copying) work->dag.complete(miss_read, impl_->trace.now());
         impl_->finish_prediction(work->layer,work->position);
         impl_->schedule_->fence({work->frame.block_reads_ready},
             impl_->trace.now(),"block_reads_reconciled");

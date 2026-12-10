@@ -160,22 +160,23 @@ void operations() {
 // Model-free integration on the experiment machine: two actual CUDA/CPU split
 // layers, private ranker stream, native completion and one allocated graph reused
 // across decode positions. CPU scalar sparse attention is the numerical oracle.
-void decode(int device,bool packed,solid::ScheduleMode mode,bool infllm=false,bool baseline=false,bool prefetch_ahead=true,bool separate=false,bool coalesce_uploads=true,bool per_completion=false,bool gate_history=false) {
+void decode(int device,bool packed,solid::ScheduleMode mode,bool infllm=false,bool baseline=false,bool prefetch_ahead=true,bool separate=false,bool coalesce_uploads=true,bool per_completion=false,bool gate_history=false,bool grouped=false) {
     solid::KvGeometry g{2,2,128,2,32,64,baseline||separate?solid::KvLayout::separate:solid::KvLayout::interleaved};
     g.contiguous_planes = baseline;
+    g.head_interleaved = grouped;
     const solid::SparseBudget budget=infllm?solid::SparseBudget{6,1,2,2,true,true}:solid::SparseBudget{6,1,1,1};
     const auto rope=infllm?std::optional<solid::RelativeRope>{{128,10000.f,true}}:std::nullopt;
     std::unique_ptr<ggml_backend,decltype(&ggml_backend_free)> gpu(ggml_backend_cuda_init(device),ggml_backend_free),
         cpu(ggml_backend_cpu_init(),ggml_backend_free);
     require(gpu && cpu,"decode check backends");
     auto gate=gate_history?std::make_unique<ArchiveGate>(gpu.get()):nullptr;
-    auto file=gate_history||baseline?std::make_unique<test_prefetch::File>():nullptr;
+    auto file=gate_history||baseline||grouped?std::make_unique<test_prefetch::File>():nullptr;
     auto reader=baseline?nullptr:std::make_unique<test_prefetch::Reader>(file.get());
     if (gate) {
         auto * pending=reader.get();
         reader->before_wait=[&,pending] { gate->wait(pending->pending.back().offset>=g.block_offset(1,0,0)?1:0); };
     }
-    std::unique_ptr<solid::KvStore> store=gate_history||baseline?
+    std::unique_ptr<solid::KvStore> store=gate_history||baseline||grouped?
         std::unique_ptr<solid::KvStore>{std::make_unique<solid::FileKvStore>(g,std::move(file),2048)}:
         std::unique_ptr<solid::KvStore>{std::make_unique<solid::MemoryKvStore>(g)};
     solid::AttentionSession session(std::move(store),4,budget,true,6,{}, {},std::move(reader),budget.cache_slots(g),{},rope,prefetch_ahead);
@@ -305,7 +306,7 @@ void decode(int device,bool packed,solid::ScheduleMode mode,bool infllm=false,bo
         ggml_backend_sched_reset(scheduler.get());
         return;
     }
-    require(cache->stats().current_device_rows==32 && cache->stats().current_device_bytes==32ull*g.dimension*2*sizeof(solid::Half),
+    require(cache->stats().current_device_rows==16*g.cache_heads() && cache->stats().current_device_bytes==16ull*g.token_width()*2*sizeof(solid::Half),
         "CUDA decode did not copy current KV rows on device");
     require(after.direct_decode_queries==16 && (infllm || (after.ranking.device_builder_queries==16 && after.ranking.device_builder_appends==16)) &&
         after.ranking.device_rank_queries>0 && after.ranking.query_upload_bytes==before.ranking.query_upload_bytes &&
@@ -347,6 +348,8 @@ int main(int argc,char ** argv) {
         const int device=argc==3?std::stoi(argv[2]):0; checked(cudaSetDevice(device),"select device");
         { std::unique_ptr<ggml_backend,decltype(&ggml_backend_free)> gpu(ggml_backend_cuda_init(device),ggml_backend_free); check_staged_indices(gpu.get()); check_compact_plan(gpu.get()); }
         operations();
+        for(bool separate:{false,true}) for(auto mode:{solid::ScheduleMode::overlap,solid::ScheduleMode::sync_reuse})
+            decode(device,false,mode,true,false,true,separate,true,false,false,true);
         for (bool packed:{false,true}) for (auto mode:{solid::ScheduleMode::naive,solid::ScheduleMode::overlap,solid::ScheduleMode::sync_reuse}) decode(device,packed,mode);
         for (auto mode:{solid::ScheduleMode::naive,solid::ScheduleMode::overlap,solid::ScheduleMode::sync_reuse}) decode(device,false,mode,true);
         decode(device,false,solid::ScheduleMode::naive,true,true);

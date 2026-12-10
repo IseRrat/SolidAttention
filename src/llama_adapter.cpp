@@ -1063,7 +1063,7 @@ ggml_tensor * AttentionNode::build(ggml_context * context, ggml_tensor * query, 
         const auto slots = impl_->prefetch->tokens_per_head();
         auto * bank = impl_->prefetch->tensor();
         const auto stride = bank->nb[1];
-        const auto head_stride = g.head_interleaved ? 2 * g.dimension * sizeof(Half) : bank->nb[2];
+        const auto head_stride = g.head_interleaved ? (g.layout==KvLayout::interleaved?2:1) * g.dimension * sizeof(Half) : bank->nb[2];
         auto * keys = ggml_view_3d(context, bank, g.dimension, slots, g.heads, stride, head_stride, 0);
         auto * values = ggml_view_3d(context, bank, g.dimension, slots, g.heads, stride, head_stride,
             g.layout==KvLayout::interleaved?g.dimension*sizeof(Half):bank->nb[3]);
@@ -1211,7 +1211,7 @@ AttentionAdapter::AttentionAdapter(const llama_model * model, const AttentionCon
     geometry.contiguous_planes = !options.in_memory && !options.interleaved && !options.prefetch;
     geometry.file_capacity_tokens = options.session_file_capacity_tokens;
     geometry.head_interleaved = !options.in_memory && options.gpu_decode && options.infllm_attention &&
-        options.prefetch && options.sparse && options.interleaved && options.fuse_kv_projection;
+        options.prefetch && options.sparse && options.fuse_kv_projection;
     impl_->dense_enabled = options.gpu_decode && !options.sparse && !options.fuse_kv_projection && geometry.contiguous_planes;
     if (options.infllm_attention && !options.in_memory && !options.prefetch && !options.interleaved &&
         !options.fuse_kv_projection && options.selection_replay.empty()) {
